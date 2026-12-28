@@ -50,51 +50,62 @@ func TestBlindReasons(t *testing.T) {
 		"readable request": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
 			t.Client(p, 1)
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte(request))
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte("more body"))
+			t.Write(p, 1, []byte(request))
+			t.Write(p, 1, []byte("more body"))
 		}, nil},
 		"session address reused": {func(t *Tracker) {
 			for range 3 {
 				t.Connect(p, 5000, remote)
 				t.Client(p, 1)
-				t.Write(p, 1, tlsprobe.OpenSSL, []byte(request))
+				t.Write(p, 1, []byte(request))
 			}
 		}, nil},
 		"client state set again on close, as curl does": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
 			t.Client(p, 1)
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte(request))
+			t.Write(p, 1, []byte(request))
 			t.Client(p, 1)
 		}, nil},
 		"another TLS library": {func(t *Tracker) { t.Connect(p, 5000, remote) }, []string{"1 unsupported-tls"}},
 		"OpenSSL and another library": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
 			t.Client(p, 1)
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte(request))
+			t.Write(p, 1, []byte(request))
 			t.Connect(p, 5001, remote)
 		}, []string{"1 unsupported-tls"}},
 		"http2": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
 			t.Client(p, 1)
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte(http2))
+			t.Write(p, 1, []byte(http2))
 		}, []string{"1 http2-unread"}},
 		"Go http2": {func(t *Tracker) {
 			for conn := range uint64(2) {
 				t.Connect(p, 5000, remote)
 				t.Client(p, conn)
-				t.Write(p, conn, tlsprobe.GoTLS, []byte(http2))
+				t.Write(p, conn, []byte(http2))
 				t.Request(p, 100+conn)
 				t.Request(p, 100+conn)
 			}
 		}, nil},
+		"http2 with nghttp2 over OpenSSL": {func(t *Tracker) {
+			t.Connect(p, 5000, remote)
+			t.Client(p, 1)
+			t.Write(p, 1, []byte(http2))
+			t.Request(p, 100)
+		}, nil},
+		"http2 with nghttp2 from before the watch": {func(t *Tracker) {
+			t.Connect(p, 5000, remote)
+			t.Write(p, 1, []byte("\x00\x00\x05\x01"))
+			t.Request(p, 100)
+		}, nil},
 		"Go http2 whose headers were not seen": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
 			t.Client(p, 1)
-			t.Write(p, 1, tlsprobe.GoTLS, []byte(http2))
+			t.Write(p, 1, []byte(http2))
 		}, []string{"1 http2-unread"}},
 		"Go http2 from before the watch": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
-			t.Write(p, 1, tlsprobe.GoTLS, []byte("\x00\x00\x05\x01"))
+			t.Write(p, 1, []byte("\x00\x00\x05\x01"))
 			t.Request(p, 100)
 		}, nil},
 		"unencrypted http2, whose bodies are not seen": {func(t *Tracker) {
@@ -104,14 +115,14 @@ func TestBlindReasons(t *testing.T) {
 		"Go http2 does not hide another connection": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
 			t.Client(p, 1)
-			t.Write(p, 1, tlsprobe.GoTLS, []byte(http2))
+			t.Write(p, 1, []byte(http2))
 			t.Request(p, 100)
 			t.Connect(p, 5001, remote)
 		}, []string{"1 unsupported-tls"}},
 		"not http": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
 			t.Client(p, 1)
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte("\x00\x00\x00\x08"))
+			t.Write(p, 1, []byte("\x00\x00\x00\x08"))
 		}, []string{"1 unknown-protocol"}},
 		"session that never wrote": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
@@ -119,15 +130,15 @@ func TestBlindReasons(t *testing.T) {
 		}, []string{"1 no-writes-seen"}},
 		"session from before the watch": {func(t *Tracker) {
 			t.Connect(p, 5000, remote)
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte("rest of a body"))
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte(request))
-			t.Write(p, 1, tlsprobe.OpenSSL, []byte(request))
+			t.Write(p, 1, []byte("rest of a body"))
+			t.Write(p, 1, []byte(request))
+			t.Write(p, 1, []byte(request))
 		}, nil},
 		"process hooked after its handshake": {func(t *Tracker) {
 			t.Connect(late, 5000, remote)
-			t.Write(late, 1, tlsprobe.OpenSSL, []byte(request))
+			t.Write(late, 1, []byte(request))
 		}, []string{"1 hooked-late"}},
-		"responses from a server": {func(t *Tracker) { t.Write(p, 1, tlsprobe.OpenSSL, []byte("HTTP/1.1 200 OK\r\n")) }, nil},
+		"responses from a server": {func(t *Tracker) { t.Write(p, 1, []byte("HTTP/1.1 200 OK\r\n")) }, nil},
 		"reported by the probe":   {func(t *Tracker) { t.Problem(p, "dropped") }, []string{"1 dropped"}},
 	} {
 		tr := tracker()
@@ -153,23 +164,23 @@ func TestConnectionsOpenBeforeTheWatch(t *testing.T) {
 		"never read": {func(t *Tracker) { t.SetExisting([]Socket{socket(1)}) }, []string{"1 existing-connection"}},
 		"read later": {func(t *Tracker) {
 			t.SetExisting([]Socket{socket(1)})
-			t.Write(origin(1), 1, tlsprobe.OpenSSL, []byte(request))
+			t.Write(origin(1), 1, []byte(request))
 		}, nil},
 		"used by a forked child": {func(t *Tracker) {
 			t.SetExisting([]Socket{socket(1, 2)})
-			t.Write(origin(2), 1, tlsprobe.OpenSSL, []byte(request))
+			t.Write(origin(2), 1, []byte(request))
 		}, nil},
 		"also seen connecting": {func(t *Tracker) {
 			t.SetExisting([]Socket{socket(1)})
 			t.Connect(origin(1), 5000, remote)
 			t.Client(origin(1), 1)
-			t.Write(origin(1), 1, tlsprobe.OpenSSL, []byte(request))
+			t.Write(origin(1), 1, []byte(request))
 		}, nil},
 		"seen connecting before the listing": {func(t *Tracker) {
 			t.Connect(origin(1), 5000, remote)
 			t.SetExisting([]Socket{socket(1)})
 			t.Client(origin(1), 1)
-			t.Write(origin(1), 1, tlsprobe.OpenSSL, []byte(request))
+			t.Write(origin(1), 1, []byte(request))
 		}, nil},
 	} {
 		tr := tracker()

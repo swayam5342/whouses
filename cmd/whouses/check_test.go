@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -62,8 +63,13 @@ type watching struct {
 // check starts a watch and returns once its hooks are in place.
 func check(t *testing.T, key string, args ...string) *watching {
 	t.Helper()
+	return watchWith(t, key, append([]string{"check", "--key-stdin"}, args...)...)
+}
+
+func watchWith(t *testing.T, key string, args ...string) *watching {
+	t.Helper()
 	w := &watching{drained: make(chan struct{})}
-	w.cmd = exec.Command(os.Args[0], append([]string{"check", "--key-stdin", "--state-dir", stateDir(t)}, args...)...)
+	w.cmd = exec.Command(os.Args[0], append(args, "--state-dir", stateDir(t))...)
 	w.cmd.Env = []string{asCLI + "=1"}
 	w.cmd.Stdin = strings.NewReader(key)
 	w.cmd.Stdout = &w.stdout
@@ -423,14 +429,14 @@ func TestCheckWithoutPrivilegesFails(t *testing.T) {
 	want(t, r, 1, "needs root")
 }
 
-func TestParseWatch(t *testing.T) {
+func TestParseTime(t *testing.T) {
 	for in, want := range map[string]time.Duration{
 		"7d": 7 * 24 * time.Hour, "90m": 90 * time.Minute, "2s": 2 * time.Second,
 		"": 0, "0s": 0, "-1h": 0, "-1d": 0, "d": 0, "1.5d": 0, "999999999d": 0, "500ms": 0,
 	} {
-		got, err := parseWatch(in)
-		if got != want || (err != nil) != (want == 0) {
-			t.Errorf("%q: %v, %v; want %v", in, got, err, want)
+		got, ok := parseTime(in)
+		if got != want || ok != (want != 0) {
+			t.Errorf("%q: %v, %v; want %v", in, got, ok, want)
 		}
 	}
 }
@@ -535,16 +541,91 @@ func TestRustlsClientIsBlind(t *testing.T) {
 	}
 }
 
-func TestHTTP2OverOpenSSLIsBlind(t *testing.T) {
+const nodeHTTP2 = `
+const session = require("http2").connect(process.argv[1], {rejectUnauthorized: false});
+session.on("connect", () => console.log("up"));
+const lines = require("readline").createInterface({input: process.stdin});
+let key;
+lines.on("line", l => {
+  key = key || l;
+  const r = session.request({":path": "/", authorization: "Bearer " + key});
+  r.on("close", () => console.log("sent")); r.resume(); r.end();
+}).on("close", () => session.close());
+`
+
+func TestCheckFindsHTTP2OverOpenSSL(t *testing.T) {
 	key := live(t)
 	ip, port, _, sent := outbound(t, true)
 	cl := start(t, nil, "curl", "-sk", "--http2", "-K", "-", "https://"+ip+":"+port)
-	w := check(t, key, "--watch", "1h")
+	w := check(t, key, "--watch", "1h", "--json")
 	cl.send(t, curlConfig(key))
 	if <-sent != "Bearer "+key {
 		t.Fatal("the key was not sent")
 	}
-	want(t, w.stop(), 12, "BLIND", "/usr/bin/curl", "http2-unread")
+	r := w.stopJSON(t)
+	if len(r.Sending) != 1 || r.Sending[0].Workload.Name != "/usr/bin/curl uid 0" || r.Sending[0].Hosts[ip+":"+port] == 0 {
+		t.Errorf("sending: %+v", r.Sending)
+	}
+	if got := blindReason(r, cl.cmd.Process.Pid); got != nil {
+		t.Errorf("blind: %v", got)
+	}
+}
+
+func TestHTTP2RequestWithTooManyHeadersIsBlind(t *testing.T) {
+	key := live(t)
+	ip, port, _, sent := outbound(t, true)
+	cl := start(t, nil, "curl", "-sk", "--http2", "-K", "-", "https://"+ip+":"+port)
+	w := check(t, key, "--watch", "1h", "--json")
+	cl.send(t, strings.Repeat("header = \"X-Filler: some-long-value\"\n", 70)+curlConfig(key))
+	if <-sent != "Bearer "+key {
+		t.Fatal("the key was not sent")
+	}
+	r := w.stopJSON(t)
+	if got := blindReason(r, cl.cmd.Process.Pid); !slices.Contains(got, "truncated") {
+		t.Errorf("blind: %v; want truncated", got)
+	}
+}
+
+func TestCheckFindsNodeHTTP2AttachedAfterTheFirstRequest(t *testing.T) {
+	key := live(t)
+	ip, port, _, sent := outbound(t, true)
+	cmd := exec.Command("/usr/local/bin/node", "-e", nodeHTTP2, "https://"+ip+":"+port)
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+	lines := bufio.NewScanner(stdout)
+	lines.Scan() // connected
+	io.WriteString(stdin, key+"\n")
+	lines.Scan() // the first request is done
+	<-sent
+	w := check(t, key, "--watch", "1h", "--json")
+	io.WriteString(stdin, "again\n")
+	lines.Scan()
+	stdin.Close()
+	cmd.Wait()
+	if <-sent != "Bearer "+key {
+		t.Fatal("the key was not sent again")
+	}
+	r := w.stopJSON(t)
+	if len(r.Sending) != 1 || blindReason(r, cmd.Process.Pid) != nil {
+		t.Errorf("sending %+v, blind %+v", r.Sending, r.Blind)
+	}
+}
+
+// Some programs bring their own HTTP/2 code, whose headers no probe sees.
+func TestOtherHTTP2OverOpenSSLIsBlind(t *testing.T) {
+	key := live(t)
+	ip, port, _, _ := outbound(t, false)
+	cl := start(t, nil, "python3", "-c", pythonSocket+`
+s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"); time.sleep(0.2)`, "https://"+ip+":"+port)
+	w := check(t, key, "--watch", "1h", "--json")
+	cl.send(t, key)
+	if got := blindReason(w.stopJSON(t), cl.cmd.Process.Pid); len(got) != 1 || got[0] != "http2-unread" {
+		t.Errorf("blind for %v, want http2-unread", got)
+	}
 }
 
 func TestQUICAndPlainTrafficAreBlind(t *testing.T) {
@@ -753,5 +834,108 @@ func TestServerThatRepliesWithTheKeyIsNotSending(t *testing.T) {
 				t.Errorf("a reply was counted as sending:\n%s", r.stdout)
 			}
 		})
+	}
+}
+
+func keyFile(t *testing.T, key string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func rotate(t *testing.T, oldKey, newKey string, args ...string) *watching {
+	t.Helper()
+	return watchWith(t, "", append([]string{"rotate", "--old-key-file", keyFile(t, oldKey), "--new-key-file", keyFile(t, newKey), "--watch", "1h"}, args...)...)
+}
+
+func (w *watching) states(t *testing.T) (map[string]report.State, report.Rotation) {
+	t.Helper()
+	res := w.stop()
+	var r report.Rotation
+	if err := json.Unmarshal([]byte(res.stdout), &r); err != nil {
+		t.Fatalf("exit %d, %v", res.code, err)
+	}
+	states := map[string]report.State{}
+	for _, x := range r.Workloads {
+		states[filepath.Base(strings.TrimSuffix(x.Workload.Name, " uid 0"))] = x.State
+	}
+	return states, r
+}
+
+func TestRotateShowsWhoHasMoved(t *testing.T) {
+	oldKey, next := live(t), newKey()
+	ip, port, _, _ := outbound(t, true)
+	url := "https://" + ip + ":" + port
+	hold(t, "K="+oldKey) // a shell that sends nothing
+	onlyOld := start(t, nil, "curl", "-sk", "--http2", "-K", "-", url)
+	onlyNew := start(t, nil, "/usr/local/bin/node", "-e", nodeGet, url)
+	goOld, goNew := start(t, nil, "goclient", "get", "h2", url), start(t, nil, "goclient", "get", "h2", url)
+	pyNew, pyOld := start(t, nil, "python3", "-c", pythonGet, url), start(t, nil, "python3", "-c", pythonGet, url)
+
+	w := rotate(t, oldKey, next, "--settle", "2s", "--json")
+	onlyOld.send(t, curlConfig(oldKey))
+	goOld.send(t, oldKey)
+	time.Sleep(3 * time.Second)
+	onlyNew.send(t, next)
+	goNew.send(t, next)
+	pyNew.send(t, next)
+	pyOld.send(t, oldKey)
+
+	got, r := w.states(t)
+	for program, want := range map[string]report.State{
+		"curl": report.Old, "goclient": report.Switched, "node": report.Switched, "python3.11": report.Mixed,
+	} {
+		if got[program] != want {
+			t.Errorf("%s is %q, want %s", program, got[program], want)
+		}
+	}
+	unseen := 0
+	for _, x := range r.Workloads {
+		if x.State == report.Unseen && len(x.Old.Held) == 1 && x.Old.Held[0] == "environ:K" {
+			unseen++
+		}
+	}
+	if unseen != 1 || r.Verdict != report.NotSafe {
+		t.Errorf("%d unseen holders of the old key, verdict %s: %+v", unseen, r.Verdict, r.Workloads)
+	}
+}
+
+func TestRotateResumes(t *testing.T) {
+	oldKey, next := live(t), newKey()
+	url := server(t)
+	cl := start(t, nil, "python3", "-c", pythonGet, url)
+	oldFile, newFile := keyFile(t, oldKey), keyFile(t, next)
+	args := []string{"rotate", "--old-key-file", oldFile, "--new-key-file", newFile, "--watch", "1h"}
+	w := watchWith(t, "", args...)
+	cl.send(t, oldKey)
+	w.cmd.Process.Signal(syscall.SIGTERM)
+	want(t, w.wait(), 10, "OLD", "python3")
+	want(t, watchWith(t, "", args...).stop(), 10, "OLD", "python3", "resuming", "not watching for")
+}
+
+func TestRotateRejectsBadOptions(t *testing.T) {
+	a, b := keyFile(t, key), keyFile(t, newKey())
+	missing := "/nope/" + key
+	for name, c := range map[string]struct {
+		args []string
+		say  string
+	}{
+		"no files":      {[]string{"--watch", "1h"}, "--old-key-file"},
+		"no new key":    {[]string{"--watch", "1h", "--old-key-file", a}, "--new-key-file"},
+		"no --watch":    {[]string{"--old-key-file", a, "--new-key-file", b}, "--watch"},
+		"same key":      {[]string{"--watch", "1h", "--old-key-file", a, "--new-key-file", a}, "contains"},
+		"longer key":    {[]string{"--watch", "1h", "--old-key-file", a, "--new-key-file", keyFile(t, key+"2")}, "contains"},
+		"key as a path": {[]string{"--watch", "1h", "--old-key-file", missing, "--new-key-file", b}, "old key"},
+		"bad --settle":  {[]string{"--watch", "1h", "--old-key-file", a, "--new-key-file", b, "--settle", "soon"}, "--settle"},
+		"signing":       {[]string{"--watch", "1h", "--old-key-file", a, "--new-key-file", b, "--kind", "signing"}, "never sent"},
+		"stdin":         {[]string{"--watch", "1h", "--old-key-file", a, "--new-key-file", b, "--key-stdin"}, "unknown flag"},
+	} {
+		r := cli(t, "", nil, append(append([]string{"rotate"}, c.args...), "--state-dir", stateDir(t))...)
+		if r.code != 1 || r.stdout != "" || !strings.Contains(r.stderr, c.say) || findLeak([]byte(r.stderr)) != "" {
+			t.Errorf("%s: exit %d, %d bytes of stderr; want exit 1 mentioning %q and not the key", name, r.code, len(r.stderr), c.say)
+		}
 	}
 }

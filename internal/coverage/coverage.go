@@ -36,7 +36,7 @@ type process struct {
 	sessions map[uint64]*session
 	flags    map[string]bool
 
-	// Go writes HTTP/2 headers through an encoder, whose address is not the session's.
+	// HTTP/2 headers go through an encoder, whose address is not the session's.
 	http2    int             // sessions in written that began HTTP/2
 	encoders map[uint64]bool // those that wrote a request
 	opaque   map[uint64]bool // sessions from before the watch, in the middle of something
@@ -131,7 +131,7 @@ func (t *Tracker) Client(o tlsprobe.Origin, conn uint64) {
 }
 
 // Write records the start of a write by a TLS session that is not known to be a server's.
-func (t *Tracker) Write(o tlsprobe.Origin, conn uint64, source tlsprobe.Source, data []byte) {
+func (t *Tracker) Write(o tlsprobe.Origin, conn uint64, data []byte) {
 	request := match.IsRequest(data)
 	var s *session
 	if p := t.procs[processID{o.PID, o.Start}]; p != nil {
@@ -148,7 +148,7 @@ func (t *Tracker) Write(o tlsprobe.Origin, conn uint64, source tlsprobe.Source, 
 			if o.Start > t.toolStart {
 				p.flags["hooked-late"] = true
 			}
-		} else if source == tlsprobe.GoTLS {
+		} else {
 			t.process(o).opaque[conn] = true
 		}
 		return
@@ -160,17 +160,13 @@ func (t *Tracker) Write(o tlsprobe.Origin, conn uint64, source tlsprobe.Source, 
 	p := t.process(o)
 	p.written++
 	if bytes.HasPrefix(data, []byte("PRI * HTTP/2.0\r\n")) {
-		if source == tlsprobe.GoTLS {
-			p.http2++
-		} else {
-			p.flags["http2-unread"] = true
-		}
+		p.http2++
 	} else if !request {
 		p.flags["unknown-protocol"] = true
 	}
 }
 
-// Request records that a Go HTTP/2 encoder wrote a request, so its headers can be read.
+// Request records that an HTTP/2 encoder wrote a request, so its headers can be read.
 func (t *Tracker) Request(o tlsprobe.Origin, encoder uint64) { t.process(o).encoders[encoder] = true }
 
 // Problem records something that the probe could not capture.

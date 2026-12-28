@@ -1,6 +1,6 @@
 //go:build ignore
 
-// Entry probes on OpenSSL and on Go's crypto/tls and HPACK encoder, plus the kernel's view of outbound connections, so that
+// Entry probes on OpenSSL, nghttp2, and Go's crypto/tls and HPACK encoder, plus the kernel's view of outbound connections, so that
 // traffic no probe can read is noticed. Plaintext goes only to the ring buffer.
 
 #include <linux/bpf.h>
@@ -17,6 +17,7 @@ char LICENSE[] SEC("license") = "GPL";
 #define CHUNK 4096
 #define MAX_CHUNKS 9 // Go copies bodies in 32 KiB writes
 #define SMALL 512
+#define MAX_HEADERS 64
 #define DUPLICATE_NS 1000000
 #define MAX_PIDNS_DEPTH 8
 
@@ -26,8 +27,8 @@ char LICENSE[] SEC("license") = "GPL";
 #define TCP_CLOSE 7
 #define HTTPS __builtin_bswap16(443)
 
-enum { KIND_WRITE, KIND_EXEC, KIND_CLIENT, KIND_CONNECT, KIND_GO_WRITE, KIND_FIELD };
-enum { PROBLEM_DROPPED, PROBLEM_READ_FAILED, PROBLEM_QUIC };
+enum { KIND_WRITE, KIND_EXEC, KIND_CLIENT, KIND_CONNECT, KIND_GO_WRITE, KIND_FIELD, KIND_NGHTTP2 };
+enum { PROBLEM_DROPPED, PROBLEM_READ_FAILED, PROBLEM_QUIC, PROBLEM_TRUNCATED };
 
 // User-space registers. Written out so that no architecture's headers are needed.
 #if defined(__TARGET_ARCH_x86)
@@ -37,6 +38,7 @@ struct regs {
 #define ARG1(r) ((r)->di)
 #define ARG2(r) ((r)->si)
 #define ARG3(r) ((r)->dx)
+#define ARG4(r) ((r)->cx)
 #define GO1(r) ((r)->ax)
 #define GO2(r) ((r)->bx)
 #define GO3(r) ((r)->cx)
@@ -49,6 +51,7 @@ struct regs {
 #define ARG1(r) ((r)->x[0])
 #define ARG2(r) ((r)->x[1])
 #define ARG3(r) ((r)->x[2])
+#define ARG4(r) ((r)->x[3])
 #define GO1(r) ((r)->x[0])
 #define GO2(r) ((r)->x[1])
 #define GO3(r) ((r)->x[2])
@@ -140,6 +143,11 @@ struct write_event {
 struct small_event {
 	struct header h;
 	char data[SMALL];
+};
+
+struct nghttp2_nv {
+	u64 name, value, name_len, value_len;
+	u8 flags;
 };
 
 struct last_write {
@@ -266,11 +274,14 @@ static __always_inline struct session session_of(u64 conn)
 	return (struct session){.conn = conn, .tgid = bpf_get_current_pid_tgid() >> 32};
 }
 
-static __always_inline int capture(struct regs *ctx, u32 kind, u64 conn, u64 buf, u64 len, const char *name)
+static __always_inline int is_server(u64 conn)
 {
 	struct session s = session_of(conn);
-	if (len == 0 || bpf_map_lookup_elem(&servers, &s) || is_duplicate(ctx, conn, buf, len))
-		return 0;
+	return bpf_map_lookup_elem(&servers, &s) != 0;
+}
+
+static __always_inline int capture(u32 kind, u64 conn, u64 buf, u64 len, const char *name)
+{
 	for (u32 i = 0; i < MAX_CHUNKS; i++) {
 		u64 offset = i * CHUNK;
 		if (offset >= len)
@@ -297,6 +308,13 @@ static __always_inline int capture(struct regs *ctx, u32 kind, u64 conn, u64 buf
 		bpf_ringbuf_submit(e, 0);
 	}
 	return 0;
+}
+
+static __always_inline int write_call(struct regs *ctx, u32 kind, u64 conn, u64 buf, u64 len)
+{
+	if (len == 0 || is_server(conn) || is_duplicate(ctx, conn, buf, len))
+		return 0;
+	return capture(kind, conn, buf, len, 0);
 }
 
 static __always_inline int new_client(struct regs *ctx, u64 conn)
@@ -351,7 +369,7 @@ int go_server(struct regs *ctx)
 SEC("uprobe/go_tls_write")
 int go_write(struct regs *ctx)
 {
-	return capture(ctx, KIND_GO_WRITE, GO1(ctx), GO2(ctx), GO3(ctx), 0);
+	return write_call(ctx, KIND_GO_WRITE, GO1(ctx), GO2(ctx), GO3(ctx));
 }
 
 // The first 8 bytes of a header name as an integer. BPF has no memcmp to call.
@@ -359,44 +377,26 @@ int go_write(struct regs *ctx)
 	((u64)(a) | (u64)(b) << 8 | (u64)(c) << 16 | (u64)(d) << 24 | \
 	 (u64)(e) << 32 | (u64)(f) << 40 | (u64)(g) << 48 | (u64)(h) << 56)
 
-// WriteField sees each header in full, even when HPACK then sends only a reference to its table.
-SEC("uprobe/go_write_field")
-int go_write_field(struct regs *ctx)
+static __always_inline int is_method(u64 start)
 {
-	u64 encoder = GO1(ctx), value = GO4(ctx), len = GO5(ctx);
-	char name[16] __attribute__((aligned(8))) = {};
-	u64 n = GO3(ctx);
-	if (n > sizeof(name))
-		n = sizeof(name);
-	if (n && bpf_probe_read_user(name, n, (void *)GO2(ctx))) {
-		report_current(PROBLEM_READ_FAILED);
-		return 0;
-	}
-	// The first header tells which side this encoder is on. Its address may have
-	// belonged to the other side before.
+	return start == NAME8(':', 'm', 'e', 't', 'h', 'o', 'd', 0);
+}
+
+// field captures one header of a request, unless its value is too short to matter.
+static __always_inline int field(u32 kind, u64 conn, const char *name, u64 value, u64 len)
+{
 	u64 start = *(u64 *)name;
-	int method = start == NAME8(':', 'm', 'e', 't', 'h', 'o', 'd', 0);
-	if (method) {
-		struct session s = session_of(encoder);
-		bpf_map_delete_elem(&servers, &s);
-	} else if (start == NAME8(':', 's', 't', 'a', 't', 'u', 's', 0)) {
-		return new_server(encoder);
-	}
 	int authority = start == NAME8(':', 'a', 'u', 't', 'h', 'o', 'r', 'i');
-	if (len < min_value && !method && !authority)
+	if (len == 0 || (len < min_value && !is_method(start) && !authority))
 		return 0;
 	if (len > SMALL)
-		return capture(ctx, KIND_FIELD, encoder, value, len, name);
-
-	struct session s = session_of(encoder);
-	if (len == 0 || bpf_map_lookup_elem(&servers, &s) || is_duplicate(ctx, encoder, value, len))
-		return 0;
+		return capture(kind, conn, value, len, name);
 	struct small_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 	if (!e) {
 		report_current(PROBLEM_DROPPED);
 		return 0;
 	}
-	fill(&e->h, KIND_FIELD, encoder);
+	fill(&e->h, kind, conn);
 	asm volatile("" : "+r"(len)); // keeps the next check, which the verifier needs
 	if (len > SMALL)
 		len = SMALL;
@@ -405,9 +405,71 @@ int go_write_field(struct regs *ctx)
 		report_current(PROBLEM_READ_FAILED);
 		return 0;
 	}
-	__builtin_memcpy(e->h.name, name, sizeof(name));
+	__builtin_memcpy(e->h.name, name, sizeof(e->h.name));
 	e->h.len = len;
 	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// read_name copies the start of a header name. Failures are reported.
+static __always_inline int read_name(char *name, u64 from, u64 len)
+{
+	if (len > 16)
+		len = 16;
+	if (len && bpf_probe_read_user(name, len, (void *)from)) {
+		report_current(PROBLEM_READ_FAILED);
+		return -1;
+	}
+	return 0;
+}
+
+// WriteField sees each header in full, even when HPACK then sends only a reference to its table.
+SEC("uprobe/go_write_field")
+int go_write_field(struct regs *ctx)
+{
+	u64 encoder = GO1(ctx), value = GO4(ctx), len = GO5(ctx);
+	char name[16] __attribute__((aligned(8))) = {};
+	if (read_name(name, GO2(ctx), GO3(ctx)))
+		return 0;
+	// The first header tells which side this encoder is on. Its address may have
+	// belonged to the other side before.
+	u64 start = *(u64 *)name;
+	if (start == NAME8(':', 's', 't', 'a', 't', 'u', 's', 0))
+		return new_server(encoder);
+	if (is_method(start)) {
+		struct session s = session_of(encoder);
+		bpf_map_delete_elem(&servers, &s);
+	}
+	if (is_server(encoder) || is_duplicate(ctx, encoder, value, len))
+		return 0;
+	return field(KIND_FIELD, encoder, name, value, len);
+}
+
+// Not static, so that the verifier checks it once and not for every header.
+__attribute__((noinline)) int nghttp2_header(u64 session, u64 from)
+{
+	struct nghttp2_nv nv;
+	char name[16] __attribute__((aligned(8))) = {};
+	if (bpf_probe_read_user(&nv, sizeof(nv), (void *)from)) {
+		report_current(PROBLEM_READ_FAILED);
+		return 0;
+	}
+	if (read_name(name, nv.name, nv.name_len))
+		return 0;
+	return field(KIND_NGHTTP2, session, name, nv.value, nv.value_len);
+}
+
+// Only clients submit requests. Both versions of the function take the headers in the same place.
+SEC("uprobe/nghttp2_submit_request")
+int nghttp2_request(struct regs *ctx)
+{
+	u64 session = ARG1(ctx), headers = ARG3(ctx), n = ARG4(ctx);
+	if (is_duplicate(ctx, session, headers, n))
+		return 0;
+	for (u32 i = 0; i < MAX_HEADERS && i < n; i++)
+		nghttp2_header(session, headers + i * sizeof(struct nghttp2_nv));
+	if (n > MAX_HEADERS)
+		report_current(PROBLEM_TRUNCATED);
 	return 0;
 }
 
@@ -415,13 +477,13 @@ SEC("uprobe/SSL_write")
 int ssl_write(struct regs *ctx)
 {
 	int len = (int)ARG3(ctx);
-	return len > 0 ? capture(ctx, KIND_WRITE, ARG1(ctx), ARG2(ctx), len, 0) : 0;
+	return len > 0 ? write_call(ctx, KIND_WRITE, ARG1(ctx), ARG2(ctx), len) : 0;
 }
 
 SEC("uprobe/SSL_write_ex")
 int ssl_write_ex(struct regs *ctx)
 {
-	return capture(ctx, KIND_WRITE, ARG1(ctx), ARG2(ctx), ARG3(ctx), 0);
+	return write_call(ctx, KIND_WRITE, ARG1(ctx), ARG2(ctx), ARG3(ctx));
 }
 
 SEC("raw_tracepoint/sched_process_exec")

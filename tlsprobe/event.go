@@ -21,15 +21,19 @@ const (
 	OpenSSL Source = iota // a TLS write
 	GoTLS                 // a TLS write by crypto/tls
 	GoHPACK               // the value of one HTTP/2 header, before compression
+	NGHTTP2               // the same, from nghttp2
 )
+
+// IsHeader reports whether events from s are header values rather than writes.
+func (s Source) IsHeader() bool { return s == GoHPACK || s == NGHTTP2 }
 
 // Event is up to 4 KiB of one write or header value.
 type Event struct {
 	Origin
 	Source    Source
-	Name      []byte // GoHPACK only: up to 16 bytes of the header name, valid as long as Data
+	Name      []byte // headers only: up to 16 bytes of the header name, valid as long as Data
 	Time      time.Time
-	Conn      uint64 // address of the SSL, *tls.Conn or *hpack.Encoder
+	Conn      uint64 // address of the SSL, *tls.Conn, *hpack.Encoder or nghttp2_session
 	Offset    uint32 // where Data starts within the write
 	Data      []byte // valid only until Handle returns
 	Truncated bool   // the write continues, but the rest was not captured
@@ -44,7 +48,7 @@ type Handler interface {
 	// Connect reports an outbound TCP connection to an address other than loopback.
 	Connect(from Origin, local uint16, remote netip.AddrPort)
 	// Problem reports, once per process, something that was not captured:
-	// "dropped", "read-failed" or "quic".
+	// "dropped", "read-failed", "quic" or "truncated".
 	Problem(from Origin, what string)
 	// Tick is called about once a second. Lost counts failures since the last
 	// call that could not be tied to a process.

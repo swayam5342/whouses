@@ -1,6 +1,6 @@
 //go:build linux
 
-// Package state saves an unfinished watch, so that a restart can continue it.
+// Package state saves an unfinished watch of one or more keys, so that a restart can continue it.
 package state
 
 import (
@@ -11,34 +11,34 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/swayam5342/whouses/internal/needle"
 	"github.com/swayam5342/whouses/internal/report"
 )
 
-// File is the saved state of one key's watch. It is locked until Close.
+// File is the saved state of a watch. It is locked until Close.
 type File struct {
 	path string
 	lock *os.File
 }
 
-// Open returns the unfinished watch in dir, or nil if there is none.
-func Open(dir, fingerprint string) (*File, *report.Watch, error) {
-	f := &File{path: filepath.Join(dir, fingerprint+".json")}
+// Open returns the unfinished watch of that name in dir, with an entry for each
+// key, or nil if there is none.
+func Open(dir, name string) (*File, []report.Watch, error) {
+	f := &File{path: filepath.Join(dir, name+".json")}
 	var err error
 	// The lock has its own file, because saving replaces the state file.
-	f.lock, err = os.OpenFile(filepath.Join(dir, fingerprint+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f.lock, err = os.OpenFile(filepath.Join(dir, name+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, nil, fmt.Errorf("lock state: %w", err)
 	}
 	if err := syscall.Flock(int(f.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.lock.Close()
-		return nil, nil, errors.New("another check of this key is already running")
+		return nil, nil, errors.New("another watch of this key is already running")
 	}
 	b, err := os.ReadFile(f.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return f, nil, nil
 	}
-	var w report.Watch
+	var w []report.Watch
 	if err == nil {
 		err = json.Unmarshal(b, &w)
 	}
@@ -46,19 +46,19 @@ func Open(dir, fingerprint string) (*File, *report.Watch, error) {
 		f.lock.Close()
 		return nil, nil, fmt.Errorf("resume the watch saved in %s (delete it to start over): %w", f.path, err)
 	}
-	return f, &w, nil
+	return f, w, nil
 }
 
 // Path is where the state is saved.
 func (f *File) Path() string { return f.path }
 
-// Save replaces the state in one step. It refuses to write the key.
-func (f *File) Save(w report.Watch, set *needle.Set) error {
+// Save replaces the state in one step, unless hasKey finds a key in it.
+func (f *File) Save(w []report.Watch, hasKey func([]byte) bool) error {
 	b, err := json.Marshal(w)
 	if err != nil {
 		return err
 	}
-	if set.Match(b) {
+	if hasKey(b) {
 		return errors.New("a path or process name in it contains the key")
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(f.path), filepath.Base(f.path)+".*") // mode 0600

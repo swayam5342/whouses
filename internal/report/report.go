@@ -197,13 +197,13 @@ var reasonText = map[string]string{
 	"permission-denied":   "environment or arguments not readable",
 	"read-failed":         "some memory could not be read",
 	"unsupported-tls":     "outbound connections through another TLS library, Go before 1.17, or without TLS",
-	"http2-unread":        "HTTP/2 over OpenSSL, or from a Go program whose headers could not be read",
+	"http2-unread":        "HTTP/2 whose headers could not be read",
 	"unknown-protocol":    "TLS that can be read, but not HTTP",
 	"no-writes-seen":      "a TLS session whose writes were not seen",
 	"hooked-late":         "sent before its TLS library was hooked",
 	"existing-connection": "a connection from before the watch that was never read",
 	"quic":                "HTTP/3 over UDP",
-	"truncated":           "a write longer than 36 KiB, searched only at its start",
+	"truncated":           "a write longer than 36 KiB, or a request with over 64 headers, searched only at its start",
 	"dropped":             "traffic came faster than it could be read",
 }
 
@@ -228,40 +228,16 @@ func (r Report) Text(w io.Writer) error {
 			name(s.Workload), pids(s.Processes, s.Total), strings.Join(hosts, ", "), ago(r.Time.Sub(s.Last)), s.Writes)
 	}
 	for _, g := range r.Holding {
-		var where []string
-		for _, p := range g.Processes {
-			for _, place := range p.Where {
-				if !slices.Contains(where, place) {
-					where = append(where, place)
-				}
-			}
-		}
+		where := g.places()
 		inArguments = inArguments || slices.Contains(where, "cmdline")
 		fmt.Fprintf(tw, "HOLDING\t%s\t%s\t%s\n", name(g.Workload), pids(g.Processes, g.Total), strings.Join(where, ", "))
 	}
 	for _, f := range r.Files {
 		fmt.Fprintf(tw, "FILE\t%s\t\tno proof that a process loaded it\n", clean(f))
 	}
-	for _, g := range r.Blind {
-		fmt.Fprintf(tw, "BLIND\t%s\t%s\t%s: %s\n", name(g.Workload), pids(g.Processes, g.Total), clean(g.Reason), reasonText[g.Reason])
-	}
-	for _, g := range r.Accepted {
-		fmt.Fprintf(tw, "ACCEPTED\t%s\t%s\tvouched for with --accept-blind, was blind: %s\n", name(g.Workload), pids(g.Processes, g.Total), clean(g.Reason))
-	}
+	r.writeBlind(tw)
 	tw.Flush()
-	for _, g := range r.Gaps {
-		what := gapText[g]
-		if g == "watch-gap" {
-			what = "the tool was not watching for " + duration(time.Duration(r.Downtime)*time.Second) + " between runs"
-		}
-		fmt.Fprintf(&b, "GAP       %s\n", what)
-	}
-	for _, n := range r.Notes {
-		fmt.Fprintf(&b, "\n%s\n", n)
-	}
-	if inArguments {
-		b.WriteString("\nWARNING: a key in cmdline may be readable by every local user.\n")
-	}
+	r.writeGaps(&b, inArguments)
 
 	why := "nothing found, but a scan does not watch traffic"
 	if r.Status == "watched" {
@@ -284,6 +260,44 @@ func (r Report) Text(w io.Writer) error {
 	fmt.Fprintf(&b, "\nVerdict: %s (%s)\n", r.Verdict, why)
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+func (r Report) writeBlind(tw io.Writer) {
+	for _, g := range r.Blind {
+		fmt.Fprintf(tw, "BLIND\t%s\t%s\t%s: %s\n", name(g.Workload), pids(g.Processes, g.Total), clean(g.Reason), reasonText[g.Reason])
+	}
+	for _, g := range r.Accepted {
+		fmt.Fprintf(tw, "ACCEPTED\t%s\t%s\tvouched for with --accept-blind, was blind: %s\n", name(g.Workload), pids(g.Processes, g.Total), clean(g.Reason))
+	}
+}
+
+func (r Report) writeGaps(b *strings.Builder, inArguments bool) {
+	for _, g := range r.Gaps {
+		what := gapText[g]
+		if g == "watch-gap" {
+			what = "the tool was not watching for " + duration(time.Duration(r.Downtime)*time.Second) + " between runs"
+		}
+		fmt.Fprintf(b, "GAP       %s\n", what)
+	}
+	for _, n := range r.Notes {
+		fmt.Fprintf(b, "\n%s\n", n)
+	}
+	if inArguments {
+		b.WriteString("\nWARNING: a key in cmdline may be readable by every local user.\n")
+	}
+}
+
+// places lists where the group's processes hold the key.
+func (g Group) places() []string {
+	var where []string
+	for _, p := range g.Processes {
+		for _, place := range p.Where {
+			if !slices.Contains(where, place) {
+				where = append(where, place)
+			}
+		}
+	}
+	return where
 }
 
 func name(w procinfo.Workload) string {

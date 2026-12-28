@@ -23,7 +23,7 @@ func set(t *testing.T) *needle.Set {
 	return s
 }
 
-func open(t *testing.T, dir string) (*File, *report.Watch) {
+func open(t *testing.T, dir string) (*File, []report.Watch) {
 	t.Helper()
 	f, prior, err := Open(dir, "abc")
 	if err != nil {
@@ -39,7 +39,7 @@ func TestSavedWatchIsResumedUntilRemoved(t *testing.T) {
 		t.Fatal("found a watch in an empty directory")
 	}
 	saved := report.Watch{Began: time.Unix(1, 0).UTC(), Saved: time.Unix(9, 0).UTC(), Watched: 8 * time.Second, Gaps: []string{"attach-failed"}}
-	if err := f.Save(saved, set(t)); err != nil {
+	if err := f.Save([]report.Watch{saved}, set(t).Match); err != nil {
 		t.Fatal(err)
 	}
 	if info, _ := os.Stat(filepath.Join(dir, "abc.json")); info.Mode().Perm() != 0o600 {
@@ -48,7 +48,7 @@ func TestSavedWatchIsResumedUntilRemoved(t *testing.T) {
 	f.Close()
 
 	f, prior = open(t, dir)
-	if prior == nil || prior.Watched != saved.Watched || !prior.Saved.Equal(saved.Saved) || len(prior.Gaps) != 1 {
+	if len(prior) != 1 || prior[0].Watched != saved.Watched || !prior[0].Saved.Equal(saved.Saved) || len(prior[0].Gaps) != 1 {
 		t.Fatalf("resumed %+v, want %+v", prior, saved)
 	}
 	if err := f.Remove(); err != nil {
@@ -72,7 +72,7 @@ func TestSaveRefusesToWriteTheKey(t *testing.T) {
 	dir := t.TempDir()
 	f, _ := open(t, dir)
 	w := report.Watch{Blind: []report.Group{{Workload: procinfo.Workload{Kind: "exe", Name: "/opt/" + key}}}}
-	if err := f.Save(w, set(t)); err == nil {
+	if err := f.Save([]report.Watch{w}, set(t).Match); err == nil {
 		t.Error("saved a path that contains the key")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "abc.json")); err == nil {

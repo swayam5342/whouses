@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -129,6 +130,11 @@ func (f form) index(b []byte) int {
 		}
 		from = i + 1
 	}
+}
+
+// Contains reports whether any part of other's key is in s's key.
+func (s *Set) Contains(other *Set) bool {
+	return slices.ContainsFunc(s.keys, other.Match)
 }
 
 // MatchAfter reports whether a match in b ends after b[:n]. A caller that puts

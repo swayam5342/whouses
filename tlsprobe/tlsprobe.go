@@ -43,9 +43,10 @@ const (
 	kindConnect
 	kindGoWrite
 	kindField
+	kindNGHTTP2
 )
 
-var problemNames = []string{"dropped", "read-failed", "quic"}
+var problemNames = []string{"dropped", "read-failed", "quic", "truncated"}
 
 // A new process maps its libraries shortly after exec, so look more than once.
 var retryAfter = []time.Duration{100 * time.Millisecond, time.Second}
@@ -219,12 +220,10 @@ func (p *Probe) dispatch(b []byte, now time.Time) {
 	from := origin(u64(b), u32(b[8:]), b[16:32])
 	conn := u64(b[32:])
 	switch kind := u32(b[40:]); kind {
-	case kindWrite, kindGoWrite, kindField:
-		source, name := OpenSSL, []byte(nil)
-		if kind == kindGoWrite {
-			source = GoTLS
-		} else if kind == kindField {
-			source = GoHPACK
+	case kindWrite, kindGoWrite, kindField, kindNGHTTP2:
+		source := map[uint32]Source{kindWrite: OpenSSL, kindGoWrite: GoTLS, kindField: GoHPACK, kindNGHTTP2: NGHTTP2}[kind]
+		var name []byte
+		if source.IsHeader() {
 			name, _, _ = bytes.Cut(b[56:72], []byte{0})
 		}
 		if n := int(u32(b[48:])); n <= len(b)-headerSize {
@@ -339,13 +338,16 @@ func (p *Probe) inspectAll() error {
 }
 
 // Python wheels bundle copies named like libssl-1e6df745.so.1.1. NSS's libssl3.so is something else.
-var libssl = regexp.MustCompile(`^libssl(-[^/]*)?\.so`)
+var (
+	libssl  = regexp.MustCompile(`^libssl(-[^/]*)?\.so`)
+	nghttp2 = regexp.MustCompile(`^libnghttp2(-[^/]*)?\.so`)
+)
 
 // inspect hooks the TLS code that a process uses. It opens files through /proc
 // links that lead to the exact inode in use, which works in containers and after
 // an upgrade has deleted the file.
 func (p *Probe) inspect(pid int) {
-	p.hook(fmt.Sprintf("/proc/%d/exe", pid), false)
+	p.hook(fmt.Sprintf("/proc/%d/exe", pid), program)
 
 	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
 	if err != nil {
@@ -354,20 +356,37 @@ func (p *Probe) inspect(pid int) {
 	}
 	for line := range strings.Lines(string(maps)) {
 		f := strings.Fields(line)
-		if len(f) < 6 || !strings.Contains(f[1], "x") || !libssl.MatchString(path.Base(f[5])) {
+		if len(f) < 6 || !strings.Contains(f[1], "x") {
+			continue
+		}
+		var k fileKind
+		switch base := path.Base(f[5]); {
+		case libssl.MatchString(base):
+			k = opensslLibrary
+		case nghttp2.MatchString(base):
+			k = nghttp2Library
+		default:
 			continue
 		}
 		var from, to uint64
 		if _, err := fmt.Sscanf(f[0], "%x-%x", &from, &to); err == nil {
-			p.hook(fmt.Sprintf("/proc/%d/map_files/%x-%x", pid, from, to), true)
+			p.hook(fmt.Sprintf("/proc/%d/map_files/%x-%x", pid, from, to), k)
 		}
 	}
 }
 
+type fileKind int
+
+const (
+	program fileKind = iota // may contain any of the libraries
+	opensslLibrary
+	nghttp2Library
+)
+
 // hook attaches to a file once, however many processes use it.
 // shortcut: hooks stay until Stop and keep removed container layers on disk until
 // then; detach unused files if that matters on hosts with many short-lived images.
-func (p *Probe) hook(name string, isLibssl bool) {
+func (p *Probe) hook(name string, kind fileKind) {
 	f, err := os.Open(name)
 	if err != nil {
 		p.countUnlessGone(err)
@@ -390,33 +409,67 @@ func (p *Probe) hook(name string, isLibssl bool) {
 		p.missed.Add(1)
 		return
 	}
-	opts := &link.UprobeOptions{Cookie: uint64(len(p.seen))}
-	if !isLibssl && p.hookGo(f, exe, opts.Cookie) {
+	cookie := uint64(len(p.seen))
+	hooked := false
+	if kind == program && p.hookGo(f, exe, cookie) {
+		hooked = true
+	}
+	for _, library := range []fileKind{opensslLibrary, nghttp2Library} {
+		if kind != program && kind != library {
+			continue
+		}
+		err := p.hookLibrary(exe, library, cookie)
+		// ErrNotSupported means the symbol is only imported, so the library is hooked instead.
+		if kind == program && (errors.Is(err, link.ErrNoSymbol) || errors.Is(err, link.ErrNotSupported)) {
+			continue
+		}
+		if err != nil {
+			p.missed.Add(1)
+			continue
+		}
+		hooked = true
+	}
+	if hooked {
 		p.hooked.Add(1)
 	}
-	attach := func(symbol string, prog *ebpf.Program) error {
-		l, err := exe.Uprobe(symbol, prog, opts)
-		if err == nil {
-			p.links = append(p.links, l)
+}
+
+// hookLibrary attaches to the functions of one library. The first is in every
+// version. Newer ones may be missing.
+func (p *Probe) hookLibrary(exe *link.Executable, library fileKind, cookie uint64) error {
+	type hook struct {
+		symbol   string
+		prog     *ebpf.Program
+		optional bool
+	}
+	hooks := []hook{
+		{"SSL_write", p.objs.SslWrite, false},
+		// SSL_write_ex2 is left alone: SSL_write_ex may call it, and both would count.
+		{"SSL_write_ex", p.objs.SslWriteEx, true},
+		{"SSL_set_connect_state", p.objs.SslClient, false},
+		{"SSL_set_accept_state", p.objs.SslServer, false},
+	}
+	if library == nghttp2Library {
+		hooks = []hook{
+			{"nghttp2_submit_request", p.objs.Nghttp2Request, false},
+			{"nghttp2_submit_request2", p.objs.Nghttp2Request, true},
 		}
-		return err
 	}
-	err = attach("SSL_write", p.objs.SslWrite)
-	// ErrNotSupported means the symbol is only imported, so the library is hooked instead.
-	if !isLibssl && (errors.Is(err, link.ErrNoSymbol) || errors.Is(err, link.ErrNotSupported)) {
-		return
+	for i, h := range hooks {
+		l, err := exe.Uprobe(h.symbol, h.prog, &link.UprobeOptions{Cookie: cookie})
+		if h.optional && errors.Is(err, link.ErrNoSymbol) {
+			continue
+		}
+		if err != nil && i > 0 {
+			// Not wrapped: with the first symbol present, this is not a file without the library.
+			return fmt.Errorf("hook %s: %v", h.symbol, err)
+		}
+		if err != nil {
+			return err
+		}
+		p.links = append(p.links, l)
 	}
-	// SSL_write_ex2 is left alone: SSL_write_ex may call it, and both would count.
-	// SSL_write_ex is missing before OpenSSL 1.1.1.
-	if exErr := attach("SSL_write_ex", p.objs.SslWriteEx); !errors.Is(exErr, link.ErrNoSymbol) {
-		err = errors.Join(err, exErr)
-	}
-	err = errors.Join(err, attach("SSL_set_connect_state", p.objs.SslClient), attach("SSL_set_accept_state", p.objs.SslServer))
-	if err != nil {
-		p.missed.Add(1)
-		return
-	}
-	p.hooked.Add(1)
+	return nil
 }
 
 // hookGo reports whether f is a Go program that it hooked. A Go program it can't
