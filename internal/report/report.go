@@ -196,14 +196,14 @@ var gapText = map[string]string{
 var reasonText = map[string]string{
 	"permission-denied":   "environment or arguments not readable",
 	"read-failed":         "some memory could not be read",
-	"unsupported-tls":     "outbound connections through another TLS library, or without TLS",
-	"http2-over-openssl":  "HTTP/2, which can't be read yet",
-	"unknown-protocol":    "OpenSSL, but not HTTP/1.1",
-	"no-writes-seen":      "an OpenSSL session whose writes were not seen",
-	"hooked-late":         "sent before its OpenSSL was hooked",
+	"unsupported-tls":     "outbound connections through another TLS library, Go before 1.17, or without TLS",
+	"http2-unread":        "HTTP/2 over OpenSSL, or from a Go program whose headers could not be read",
+	"unknown-protocol":    "TLS that can be read, but not HTTP",
+	"no-writes-seen":      "a TLS session whose writes were not seen",
+	"hooked-late":         "sent before its TLS library was hooked",
 	"existing-connection": "a connection from before the watch that was never read",
 	"quic":                "HTTP/3 over UDP",
-	"truncated":           "a write longer than 16 KiB, searched only at its start",
+	"truncated":           "a write longer than 36 KiB, searched only at its start",
 	"dropped":             "traffic came faster than it could be read",
 }
 

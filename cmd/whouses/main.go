@@ -37,7 +37,7 @@ const usage = `whouses scan  --key-stdin [options]
 whouses check --key-stdin --watch 7d [options]
 
 scan lists the processes on this host that hold a key you already have. check
-first watches what programs send through OpenSSL, then scans, and lists the
+first watches what programs send over TLS, then scans, and lists the
 programs it could not read. Ctrl-C ends the watch early and still prints the
 report. After a crash, a reboot or SIGTERM, the same command continues the watch
 and reports the time in between as a gap. Run both as root in the host PID
@@ -68,10 +68,12 @@ Limits:
     finding a key there does not show that a process loaded it.
   - Child processes inherit variables they may never use.
   - scan does not watch traffic, so it can never show that a key is unused.
-  - check reads only HTTP/1.1 over OpenSSL. Programs that connect any other way
-    are listed as BLIND. That includes Go programs, HTTP/2 and unencrypted traffic.
+  - check reads HTTP/1.1 over OpenSSL, and HTTP/1.1 and HTTP/2 from Go 1.17 or
+    later (1.18 on arm64). Programs that connect any other way are listed as BLIND.
+    That includes HTTP/2 over OpenSSL and unencrypted traffic.
+  - What a server sends in its replies is not counted as sending.
   - Loopback and Unix socket connections are not checked for unreadable traffic, and
-    OpenSSL sessions over them can hide other connections of the same program.
+    TLS sessions over them can hide other connections of the same program.
   - Of UDP, only traffic to port 443 is noticed.
   - The xN count is write attempts. A program that retries a write counts again.
   - The host a key was sent to is what the client claimed.
@@ -255,7 +257,7 @@ func observe(set *needle.Set, fingerprint string, opt options) (report.Watch, fu
 	if prior != nil {
 		watcher.Resume(*prior)
 	}
-	probe, err := tlsprobe.Start(watcher)
+	probe, err := tlsprobe.Start(watcher, needle.MinLen)
 	if err != nil {
 		return report.Watch{}, closeFile, err
 	}
@@ -292,7 +294,7 @@ func observe(set *needle.Set, fingerprint string, opt options) (report.Watch, fu
 	}
 	watcher.SetExisting(existing)
 	save()
-	fmt.Fprintf(os.Stderr, "whouses: watching for %s, %d OpenSSL files hooked; Ctrl-C stops early and prints the report\n",
+	fmt.Fprintf(os.Stderr, "whouses: watching for %s, %d programs and libraries hooked; Ctrl-C stops early and prints the report\n",
 		max(0, opt.watch-base.Watched).Round(time.Second), probe.Hooked())
 
 	done := time.After(opt.watch - base.Watched - time.Since(begin))

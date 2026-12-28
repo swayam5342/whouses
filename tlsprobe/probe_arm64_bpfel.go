@@ -49,21 +49,26 @@ type probeSession struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	probeMapConnecting   = "connecting"
-	probeMapEvents       = "events"
-	probeMapLastWrites   = "last_writes"
-	probeMapLost         = "lost"
-	probeMapProblems     = "problems"
-	probeMapServers      = "servers"
-	probeProgProcessExec = "process_exec"
-	probeProgSocketState = "socket_state"
-	probeProgSslClient   = "ssl_client"
-	probeProgSslServer   = "ssl_server"
-	probeProgSslWrite    = "ssl_write"
-	probeProgSslWriteEx  = "ssl_write_ex"
-	probeProgUdp4Send    = "udp4_send"
-	probeProgUdp6Send    = "udp6_send"
-	probeVarPidnsInum    = "pidns_inum"
+	probeMapConnecting    = "connecting"
+	probeMapEvents        = "events"
+	probeMapLastWrites    = "last_writes"
+	probeMapLost          = "lost"
+	probeMapProblems      = "problems"
+	probeMapServers       = "servers"
+	probeProgGoClient     = "go_client"
+	probeProgGoServer     = "go_server"
+	probeProgGoWrite      = "go_write"
+	probeProgGoWriteField = "go_write_field"
+	probeProgProcessExec  = "process_exec"
+	probeProgSocketState  = "socket_state"
+	probeProgSslClient    = "ssl_client"
+	probeProgSslServer    = "ssl_server"
+	probeProgSslWrite     = "ssl_write"
+	probeProgSslWriteEx   = "ssl_write_ex"
+	probeProgUdp4Send     = "udp4_send"
+	probeProgUdp6Send     = "udp6_send"
+	probeVarMinValue      = "min_value"
+	probeVarPidnsInum     = "pidns_inum"
 )
 
 // loadProbe returns the embedded CollectionSpec for probe.
@@ -108,14 +113,18 @@ type probeSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type probeProgramSpecs struct {
-	ProcessExec *ebpf.ProgramSpec `ebpf:"process_exec"`
-	SocketState *ebpf.ProgramSpec `ebpf:"socket_state"`
-	SslClient   *ebpf.ProgramSpec `ebpf:"ssl_client"`
-	SslServer   *ebpf.ProgramSpec `ebpf:"ssl_server"`
-	SslWrite    *ebpf.ProgramSpec `ebpf:"ssl_write"`
-	SslWriteEx  *ebpf.ProgramSpec `ebpf:"ssl_write_ex"`
-	Udp4Send    *ebpf.ProgramSpec `ebpf:"udp4_send"`
-	Udp6Send    *ebpf.ProgramSpec `ebpf:"udp6_send"`
+	GoClient     *ebpf.ProgramSpec `ebpf:"go_client"`
+	GoServer     *ebpf.ProgramSpec `ebpf:"go_server"`
+	GoWrite      *ebpf.ProgramSpec `ebpf:"go_write"`
+	GoWriteField *ebpf.ProgramSpec `ebpf:"go_write_field"`
+	ProcessExec  *ebpf.ProgramSpec `ebpf:"process_exec"`
+	SocketState  *ebpf.ProgramSpec `ebpf:"socket_state"`
+	SslClient    *ebpf.ProgramSpec `ebpf:"ssl_client"`
+	SslServer    *ebpf.ProgramSpec `ebpf:"ssl_server"`
+	SslWrite     *ebpf.ProgramSpec `ebpf:"ssl_write"`
+	SslWriteEx   *ebpf.ProgramSpec `ebpf:"ssl_write_ex"`
+	Udp4Send     *ebpf.ProgramSpec `ebpf:"udp4_send"`
+	Udp6Send     *ebpf.ProgramSpec `ebpf:"udp6_send"`
 }
 
 // probeMapSpecs contains maps before they are loaded into the kernel.
@@ -134,6 +143,7 @@ type probeMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type probeVariableSpecs struct {
+	MinValue  *ebpf.VariableSpec `ebpf:"min_value"`
 	PidnsInum *ebpf.VariableSpec `ebpf:"pidns_inum"`
 }
 
@@ -180,6 +190,7 @@ func (m *probeMaps) Close() error {
 //
 // It can be passed to loadProbeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type probeVariables struct {
+	MinValue  *ebpf.Variable `ebpf:"min_value"`
 	PidnsInum *ebpf.Variable `ebpf:"pidns_inum"`
 }
 
@@ -187,18 +198,26 @@ type probeVariables struct {
 //
 // It can be passed to loadProbeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type probePrograms struct {
-	ProcessExec *ebpf.Program `ebpf:"process_exec"`
-	SocketState *ebpf.Program `ebpf:"socket_state"`
-	SslClient   *ebpf.Program `ebpf:"ssl_client"`
-	SslServer   *ebpf.Program `ebpf:"ssl_server"`
-	SslWrite    *ebpf.Program `ebpf:"ssl_write"`
-	SslWriteEx  *ebpf.Program `ebpf:"ssl_write_ex"`
-	Udp4Send    *ebpf.Program `ebpf:"udp4_send"`
-	Udp6Send    *ebpf.Program `ebpf:"udp6_send"`
+	GoClient     *ebpf.Program `ebpf:"go_client"`
+	GoServer     *ebpf.Program `ebpf:"go_server"`
+	GoWrite      *ebpf.Program `ebpf:"go_write"`
+	GoWriteField *ebpf.Program `ebpf:"go_write_field"`
+	ProcessExec  *ebpf.Program `ebpf:"process_exec"`
+	SocketState  *ebpf.Program `ebpf:"socket_state"`
+	SslClient    *ebpf.Program `ebpf:"ssl_client"`
+	SslServer    *ebpf.Program `ebpf:"ssl_server"`
+	SslWrite     *ebpf.Program `ebpf:"ssl_write"`
+	SslWriteEx   *ebpf.Program `ebpf:"ssl_write_ex"`
+	Udp4Send     *ebpf.Program `ebpf:"udp4_send"`
+	Udp6Send     *ebpf.Program `ebpf:"udp6_send"`
 }
 
 func (p *probePrograms) Close() error {
 	return _ProbeClose(
+		p.GoClient,
+		p.GoServer,
+		p.GoWrite,
+		p.GoWriteField,
 		p.ProcessExec,
 		p.SocketState,
 		p.SslClient,

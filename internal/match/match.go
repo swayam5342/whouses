@@ -49,18 +49,39 @@ func New(set *needle.Set) *Matcher {
 // Write searches data, which starts offset bytes into one write. Truncated
 // means the bytes that follow it were not captured.
 func (m *Matcher) Write(id Conn, now time.Time, data []byte, offset uint32, truncated bool) Result {
-	c := m.conns[id]
-	if c == nil {
-		c = &conn{}
-		m.conns[id] = c
-	}
-	c.last = now
+	c := m.conn(id)
 	if offset == 0 {
 		if host := m.requestHost(data); host != "" {
 			c.host = host
 		}
 	}
+	return m.search(c, now, data, truncated)
+}
 
+// Field searches the value of an HTTP/2 header. The connection is known by its encoder.
+func (m *Matcher) Field(id Conn, now time.Time, name string, value []byte, offset uint32, truncated bool) Result {
+	c := m.conn(id)
+	if offset == 0 {
+		if name == ":authority" {
+			c.host = m.safeHost(value)
+		}
+		clear(c.tail)
+		c.tail = c.tail[:0]
+	}
+	return m.search(c, now, value, truncated)
+}
+
+func (m *Matcher) conn(id Conn) *conn {
+	c := m.conns[id]
+	if c == nil {
+		c = &conn{}
+		m.conns[id] = c
+	}
+	return c
+}
+
+func (m *Matcher) search(c *conn, now time.Time, data []byte, truncated bool) Result {
+	c.last = now
 	kept := len(c.tail)
 	m.buf = append(append(m.buf[:0], c.tail...), data...)
 	matched := m.set.MatchAfter(m.buf, kept)
@@ -117,12 +138,15 @@ func (m *Matcher) requestHost(data []byte) string {
 			return ""
 		}
 		if name, value, ok := bytes.Cut(line, []byte(":")); ok && bytes.EqualFold(name, []byte("host")) {
-			value = bytes.TrimSpace(value)
-			if !hostName.Match(value) || m.set.Match(value) {
-				return Invalid
-			}
-			return string(value)
+			return m.safeHost(bytes.TrimSpace(value))
 		}
 		rest = after
 	}
+}
+
+func (m *Matcher) safeHost(host []byte) string {
+	if !hostName.Match(host) || m.set.Match(host) {
+		return Invalid
+	}
+	return string(host)
 }

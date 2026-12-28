@@ -130,7 +130,7 @@ func start(t *testing.T, env []string, name string, args ...string) *client {
 	t.Cleanup(func() { c.cmd.Process.Kill() })
 	for range 500 {
 		maps, _ := os.ReadFile(fmt.Sprintf("/proc/%d/maps", c.cmd.Process.Pid))
-		if bytes.Contains(maps, []byte("libssl")) || bytes.Contains(maps, []byte("bin/node")) {
+		if bytes.Contains(maps, []byte("libssl")) || bytes.Contains(maps, []byte("bin/node")) || bytes.Contains(maps, []byte("bin/go")) {
 			return c
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -246,7 +246,7 @@ func TestCheckIgnoresADifferentKeyOfTheSameLength(t *testing.T) {
 func TestCheckReportsWritesTooLongToCapture(t *testing.T) {
 	key, url := live(t), server(t)
 	cl := start(t, nil, "python3", "-c", pythonSocket+`
-s.sendall(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 40000\r\n\r\n" + b"x" * 20000 + key)`, url)
+s.sendall(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 80000\r\n\r\n" + b"x" * 40000 + key)`, url)
 	w := check(t, key, "--watch", "1h")
 	cl.send(t, key)
 	want(t, w.stop(), 12, "BLIND", "truncated")
@@ -544,7 +544,7 @@ func TestHTTP2OverOpenSSLIsBlind(t *testing.T) {
 	if <-sent != "Bearer "+key {
 		t.Fatal("the key was not sent")
 	}
-	want(t, w.stop(), 12, "BLIND", "/usr/bin/curl", "http2-over-openssl")
+	want(t, w.stop(), 12, "BLIND", "/usr/bin/curl", "http2-unread")
 }
 
 func TestQUICAndPlainTrafficAreBlind(t *testing.T) {
@@ -658,5 +658,100 @@ func TestAcceptedProgramIsListedAndNoLongerBlind(t *testing.T) {
 	accepted := blindReason(report.Report{Blind: r.Accepted}, cmd.Process.Pid)
 	if len(accepted) != 1 || blindReason(r, cmd.Process.Pid) != nil {
 		t.Errorf("accepted %+v, blind %+v", r.Accepted, r.Blind)
+	}
+}
+
+func TestCheckFindsGoSenders(t *testing.T) {
+	for _, c := range []struct{ program, proto string }{
+		{"goclient", "h1"}, {"goclient", "h2"},
+		{"goclient-stripped", "h1"}, {"goclient-stripped", "h2"},
+		{"goclient-pie", "h2"}, {"goclient-cgo", "h2"}, {"goclient-cgo-pie", "h2"},
+		{"goclient-go1.22", "h1"}, {"goclient-go1.22", "h2"},
+		{"goxnet", "h2"},
+	} {
+		t.Run(c.program+" "+c.proto, func(t *testing.T) {
+			key := live(t)
+			ip, port, _, _ := outbound(t, c.proto == "h2")
+			args := []string{"get", c.proto, "https://" + ip + ":" + port}
+			if c.program == "goxnet" {
+				args = args[2:]
+			}
+			cl := start(t, nil, c.program, args...)
+			w := check(t, key, "--watch", "1h", "--json")
+			cl.send(t, key)
+			r := w.stopJSON(t)
+			if len(r.Sending) != 1 || r.Sending[0].Processes[0].PID != cl.cmd.Process.Pid || r.Sending[0].Hosts[ip+":"+port] == 0 {
+				t.Errorf("sending: %+v", r.Sending)
+			}
+			if got := blindReason(r, cl.cmd.Process.Pid); got != nil {
+				t.Errorf("blind: %v", got)
+			}
+		})
+	}
+}
+
+// After the first request HPACK sends only a table reference in place of the key.
+func TestCheckFindsGoHTTP2AttachedAfterTheFirstRequest(t *testing.T) {
+	key := live(t)
+	ip, port, _, sent := outbound(t, true)
+	cmd := exec.Command("goclient-stripped", "twice", "h2", "https://"+ip+":"+port)
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+	io.WriteString(stdin, key+"\n")
+	stdout.Read(make([]byte, 16)) // the first request is done
+	<-sent
+	w := check(t, key, "--watch", "1h", "--json")
+	io.WriteString(stdin, "\n")
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if <-sent != "Bearer "+key {
+		t.Fatal("the key was not sent again")
+	}
+	r := w.stopJSON(t)
+	if len(r.Sending) != 1 || blindReason(r, cmd.Process.Pid) != nil {
+		t.Errorf("sending %+v, blind %+v", r.Sending, r.Blind)
+	}
+}
+
+func TestOldGoIsBlind(t *testing.T) {
+	key := live(t)
+	ip, port, _, sent := outbound(t, false)
+	cl := start(t, nil, "goclient-go1.16", "get", "h1", "https://"+ip+":"+port)
+	w := check(t, key, "--watch", "1h")
+	cl.send(t, key)
+	if <-sent != "Bearer "+key {
+		t.Fatal("the key was not sent")
+	}
+	want(t, w.stop(), 12, "BLIND", "goclient-go1.16", "unsupported-tls")
+}
+
+func TestServerThatRepliesWithTheKeyIsNotSending(t *testing.T) {
+	for _, proto := range []string{"h1", "h2"} {
+		t.Run(proto, func(t *testing.T) {
+			key := live(t)
+			cmd := exec.Command("goclient", "serve", proto, "127.0.0.1")
+			stdin, _ := cmd.StdinPipe()
+			stdout, _ := cmd.StdoutPipe()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { cmd.Process.Kill() })
+			io.WriteString(stdin, key+"\n")
+			url, _ := bufio.NewReader(stdout).ReadString('\n')
+			w := check(t, key, "--watch", "1h")
+			flag := map[string]string{"h1": "--http1.1", "h2": "--http2"}[proto]
+			body, err := exec.Command("curl", "-sk", flag, strings.TrimSpace(url)).Output()
+			if err != nil || string(body) != key {
+				t.Fatalf("the server did not reply with the key: %v", err)
+			}
+			if r := w.stop(); strings.Contains(r.stdout, "SENDING") {
+				t.Errorf("a reply was counted as sending:\n%s", r.stdout)
+			}
+		})
 	}
 }

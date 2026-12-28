@@ -14,11 +14,22 @@ type Origin struct {
 	Comm  string // process name
 }
 
-// Event is up to 4 KiB of one TLS write.
+// Source is where an event was captured.
+type Source uint8
+
+const (
+	OpenSSL Source = iota // a TLS write
+	GoTLS                 // a TLS write by crypto/tls
+	GoHPACK               // the value of one HTTP/2 header, before compression
+)
+
+// Event is up to 4 KiB of one write or header value.
 type Event struct {
 	Origin
+	Source    Source
+	Name      []byte // GoHPACK only: up to 16 bytes of the header name, valid as long as Data
 	Time      time.Time
-	Conn      uint64 // SSL* address
+	Conn      uint64 // address of the SSL, *tls.Conn or *hpack.Encoder
 	Offset    uint32 // where Data starts within the write
 	Data      []byte // valid only until Handle returns
 	Truncated bool   // the write continues, but the rest was not captured

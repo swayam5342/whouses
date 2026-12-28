@@ -104,13 +104,23 @@ func (w *Watcher) Problem(from tlsprobe.Origin, what string) {
 func (w *Watcher) Handle(ev *tlsprobe.Event) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if ev.Offset == 0 {
-		w.coverage.Write(ev.Origin, ev.Conn, ev.Data)
+	if ev.Source == tlsprobe.GoHPACK {
+		if string(ev.Name) == ":method" {
+			w.coverage.Request(ev.Origin, ev.Conn)
+		}
+	} else if ev.Offset == 0 {
+		w.coverage.Write(ev.Origin, ev.Conn, ev.Source, ev.Data)
 	}
 	if ev.Truncated {
 		w.coverage.Problem(ev.Origin, "truncated")
 	}
-	r := w.matcher.Write(match.Conn{PID: ev.PID, Start: ev.Start, ID: ev.Conn}, ev.Time, ev.Data, ev.Offset, ev.Truncated)
+	conn := match.Conn{PID: ev.PID, Start: ev.Start, ID: ev.Conn}
+	var r match.Result
+	if ev.Source == tlsprobe.GoHPACK {
+		r = w.matcher.Field(conn, ev.Time, string(ev.Name), ev.Data, ev.Offset, ev.Truncated)
+	} else {
+		r = w.matcher.Write(conn, ev.Time, ev.Data, ev.Offset, ev.Truncated)
+	}
 	if !r.Matched {
 		return
 	}

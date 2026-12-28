@@ -117,3 +117,24 @@ func TestDestinationIsRememberedForLaterWrites(t *testing.T) {
 		t.Errorf("took a destination from the middle of a write: %q", r.Host)
 	}
 }
+
+func TestHeaderFields(t *testing.T) {
+	m := matcher(t)
+	c := Conn{PID: 1}
+	m.Field(c, now, ":authority", []byte("api.example"), 0, false)
+	if r := m.Field(c, now, "authorization", []byte("Bearer "+key), 0, false); !r.Matched || r.Host != "api.example" {
+		t.Errorf("got %+v, want a match sent to api.example", r)
+	}
+	if r := m.Field(c, now, ":authority", []byte("two words"), 0, false); r.Host != Invalid {
+		t.Errorf("host %q, want %q", r.Host, Invalid)
+	}
+	// Two values are separate, but one long value arrives in pieces.
+	m.Field(c, now, "a", []byte(key[:10]), 0, false)
+	if m.Field(c, now, "b", []byte(key[10:]), 0, false).Matched {
+		t.Error("joined two header values")
+	}
+	m.Field(c, now, "a", []byte(key[:10]), 0, false)
+	if !m.Field(c, now, "a", []byte(key[10:]), 4096, false).Matched {
+		t.Error("missed a key split across two pieces of one value")
+	}
+}

@@ -1,6 +1,6 @@
 //go:build ignore
 
-// Entry probes on OpenSSL, plus the kernel's view of outbound connections, so that
+// Entry probes on OpenSSL and on Go's crypto/tls and HPACK encoder, plus the kernel's view of outbound connections, so that
 // traffic no probe can read is noticed. Plaintext goes only to the ring buffer.
 
 #include <linux/bpf.h>
@@ -15,7 +15,8 @@ typedef __u64 u64;
 char LICENSE[] SEC("license") = "GPL";
 
 #define CHUNK 4096
-#define MAX_CHUNKS 4
+#define MAX_CHUNKS 9 // Go copies bodies in 32 KiB writes
+#define SMALL 512
 #define DUPLICATE_NS 1000000
 #define MAX_PIDNS_DEPTH 8
 
@@ -25,7 +26,7 @@ char LICENSE[] SEC("license") = "GPL";
 #define TCP_CLOSE 7
 #define HTTPS __builtin_bswap16(443)
 
-enum { KIND_WRITE, KIND_EXEC, KIND_CLIENT, KIND_CONNECT };
+enum { KIND_WRITE, KIND_EXEC, KIND_CLIENT, KIND_CONNECT, KIND_GO_WRITE, KIND_FIELD };
 enum { PROBLEM_DROPPED, PROBLEM_READ_FAILED, PROBLEM_QUIC };
 
 // User-space registers. Written out so that no architecture's headers are needed.
@@ -36,6 +37,11 @@ struct regs {
 #define ARG1(r) ((r)->di)
 #define ARG2(r) ((r)->si)
 #define ARG3(r) ((r)->dx)
+#define GO1(r) ((r)->ax)
+#define GO2(r) ((r)->bx)
+#define GO3(r) ((r)->cx)
+#define GO4(r) ((r)->di)
+#define GO5(r) ((r)->si)
 #elif defined(__TARGET_ARCH_arm64)
 struct regs {
 	u64 x[31], sp, pc, pstate;
@@ -43,6 +49,11 @@ struct regs {
 #define ARG1(r) ((r)->x[0])
 #define ARG2(r) ((r)->x[1])
 #define ARG3(r) ((r)->x[2])
+#define GO1(r) ((r)->x[0])
+#define GO2(r) ((r)->x[1])
+#define GO3(r) ((r)->x[2])
+#define GO4(r) ((r)->x[3])
+#define GO5(r) ((r)->x[4])
 #endif
 
 // Only the kernel fields used here. CO-RE finds their real offsets.
@@ -98,6 +109,7 @@ struct header {
 	u32 offset;
 	u32 len;
 	u32 truncated;
+	char name[16]; // start of the header name, for KIND_FIELD
 };
 
 struct connect_event {
@@ -123,6 +135,11 @@ struct session {
 struct write_event {
 	struct header h;
 	char data[CHUNK];
+};
+
+struct small_event {
+	struct header h;
+	char data[SMALL];
 };
 
 struct last_write {
@@ -174,6 +191,7 @@ struct {
 } connecting SEC(".maps");
 
 const volatile u32 pidns_inum;
+const volatile u32 min_value; // shorter header values are not captured
 
 static __always_inline void identify(struct origin *o)
 {
@@ -222,6 +240,7 @@ static __always_inline void fill(struct header *h, u32 kind, u64 conn)
 	h->conn = conn;
 	h->kind = kind;
 	h->offset = h->len = h->truncated = 0;
+	__builtin_memset(h->name, 0, sizeof(h->name));
 }
 
 // Containers that share an image layer have different files but one inode
@@ -247,7 +266,7 @@ static __always_inline struct session session_of(u64 conn)
 	return (struct session){.conn = conn, .tgid = bpf_get_current_pid_tgid() >> 32};
 }
 
-static __always_inline int capture(struct regs *ctx, u64 conn, u64 buf, u64 len)
+static __always_inline int capture(struct regs *ctx, u32 kind, u64 conn, u64 buf, u64 len, const char *name)
 {
 	struct session s = session_of(conn);
 	if (len == 0 || bpf_map_lookup_elem(&servers, &s) || is_duplicate(ctx, conn, buf, len))
@@ -261,7 +280,7 @@ static __always_inline int capture(struct regs *ctx, u64 conn, u64 buf, u64 len)
 			report_current(PROBLEM_DROPPED);
 			break;
 		}
-		fill(&e->h, KIND_WRITE, conn);
+		fill(&e->h, kind, conn);
 		u64 n = len - offset;
 		if (n > CHUNK)
 			n = CHUNK;
@@ -270,6 +289,8 @@ static __always_inline int capture(struct regs *ctx, u64 conn, u64 buf, u64 len)
 			report_current(PROBLEM_READ_FAILED);
 			break;
 		}
+		if (name)
+			__builtin_memcpy(e->h.name, name, sizeof(e->h.name));
 		e->h.offset = offset;
 		e->h.len = n;
 		e->h.truncated = i == MAX_CHUNKS - 1 && len > MAX_CHUNKS * CHUNK;
@@ -278,11 +299,8 @@ static __always_inline int capture(struct regs *ctx, u64 conn, u64 buf, u64 len)
 	return 0;
 }
 
-// Every OpenSSL client session passes through here, because SSL_connect calls it too.
-SEC("uprobe/SSL_set_connect_state")
-int ssl_client(struct regs *ctx)
+static __always_inline int new_client(struct regs *ctx, u64 conn)
 {
-	u64 conn = ARG1(ctx);
 	struct session s = session_of(conn);
 	bpf_map_delete_elem(&servers, &s);
 	if (is_duplicate(ctx, conn, 0, 0))
@@ -297,12 +315,99 @@ int ssl_client(struct regs *ctx)
 	return 0;
 }
 
+static __always_inline int new_server(u64 conn)
+{
+	struct session s = session_of(conn);
+	u8 yes = 1;
+	bpf_map_update_elem(&servers, &s, &yes, BPF_ANY);
+	return 0;
+}
+
+// Every OpenSSL client session passes through here, because SSL_connect calls it too.
+SEC("uprobe/SSL_set_connect_state")
+int ssl_client(struct regs *ctx)
+{
+	return new_client(ctx, ARG1(ctx));
+}
+
 SEC("uprobe/SSL_set_accept_state")
 int ssl_server(struct regs *ctx)
 {
-	struct session s = session_of(ARG1(ctx));
-	u8 yes = 1;
-	bpf_map_update_elem(&servers, &s, &yes, BPF_ANY);
+	return new_server(ARG1(ctx));
+}
+
+SEC("uprobe/go_client_handshake")
+int go_client(struct regs *ctx)
+{
+	return new_client(ctx, GO1(ctx));
+}
+
+SEC("uprobe/go_server_handshake")
+int go_server(struct regs *ctx)
+{
+	return new_server(GO1(ctx));
+}
+
+SEC("uprobe/go_tls_write")
+int go_write(struct regs *ctx)
+{
+	return capture(ctx, KIND_GO_WRITE, GO1(ctx), GO2(ctx), GO3(ctx), 0);
+}
+
+// The first 8 bytes of a header name as an integer. BPF has no memcmp to call.
+#define NAME8(a, b, c, d, e, f, g, h) \
+	((u64)(a) | (u64)(b) << 8 | (u64)(c) << 16 | (u64)(d) << 24 | \
+	 (u64)(e) << 32 | (u64)(f) << 40 | (u64)(g) << 48 | (u64)(h) << 56)
+
+// WriteField sees each header in full, even when HPACK then sends only a reference to its table.
+SEC("uprobe/go_write_field")
+int go_write_field(struct regs *ctx)
+{
+	u64 encoder = GO1(ctx), value = GO4(ctx), len = GO5(ctx);
+	char name[16] __attribute__((aligned(8))) = {};
+	u64 n = GO3(ctx);
+	if (n > sizeof(name))
+		n = sizeof(name);
+	if (n && bpf_probe_read_user(name, n, (void *)GO2(ctx))) {
+		report_current(PROBLEM_READ_FAILED);
+		return 0;
+	}
+	// The first header tells which side this encoder is on. Its address may have
+	// belonged to the other side before.
+	u64 start = *(u64 *)name;
+	int method = start == NAME8(':', 'm', 'e', 't', 'h', 'o', 'd', 0);
+	if (method) {
+		struct session s = session_of(encoder);
+		bpf_map_delete_elem(&servers, &s);
+	} else if (start == NAME8(':', 's', 't', 'a', 't', 'u', 's', 0)) {
+		return new_server(encoder);
+	}
+	int authority = start == NAME8(':', 'a', 'u', 't', 'h', 'o', 'r', 'i');
+	if (len < min_value && !method && !authority)
+		return 0;
+	if (len > SMALL)
+		return capture(ctx, KIND_FIELD, encoder, value, len, name);
+
+	struct session s = session_of(encoder);
+	if (len == 0 || bpf_map_lookup_elem(&servers, &s) || is_duplicate(ctx, encoder, value, len))
+		return 0;
+	struct small_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e) {
+		report_current(PROBLEM_DROPPED);
+		return 0;
+	}
+	fill(&e->h, KIND_FIELD, encoder);
+	asm volatile("" : "+r"(len)); // keeps the next check, which the verifier needs
+	if (len > SMALL)
+		len = SMALL;
+	if (bpf_probe_read_user(e->data, len, (void *)value)) {
+		bpf_ringbuf_discard(e, 0);
+		report_current(PROBLEM_READ_FAILED);
+		return 0;
+	}
+	__builtin_memcpy(e->h.name, name, sizeof(name));
+	e->h.len = len;
+	bpf_ringbuf_submit(e, 0);
 	return 0;
 }
 
@@ -310,13 +415,13 @@ SEC("uprobe/SSL_write")
 int ssl_write(struct regs *ctx)
 {
 	int len = (int)ARG3(ctx);
-	return len > 0 ? capture(ctx, ARG1(ctx), ARG2(ctx), len) : 0;
+	return len > 0 ? capture(ctx, KIND_WRITE, ARG1(ctx), ARG2(ctx), len, 0) : 0;
 }
 
 SEC("uprobe/SSL_write_ex")
 int ssl_write_ex(struct regs *ctx)
 {
-	return capture(ctx, ARG1(ctx), ARG2(ctx), ARG3(ctx));
+	return capture(ctx, KIND_WRITE, ARG1(ctx), ARG2(ctx), ARG3(ctx), 0);
 }
 
 SEC("raw_tracepoint/sched_process_exec")

@@ -30,7 +30,7 @@ import (
 const (
 	rescanEvery = 10 * time.Second
 	tickEvery   = time.Second
-	headerSize  = 56
+	headerSize  = 72
 	connectSize = headerSize + 24
 	problemSize = 16
 	nsPerTick   = 10_000_000 // /proc counts in 1/100 s on amd64 and arm64
@@ -41,6 +41,8 @@ const (
 	kindExec
 	kindClient
 	kindConnect
+	kindGoWrite
+	kindField
 )
 
 var problemNames = []string{"dropped", "read-failed", "quic"}
@@ -77,8 +79,9 @@ type fileID struct {
 }
 
 // Start hooks the processes that are already running, then follows new ones.
-// It calls h from one goroutine until Stop returns.
-func Start(h Handler) (*Probe, error) {
+// It calls h from one goroutine until Stop returns. HTTP/2 header values shorter
+// than minValue are left out, except the ones that identify a request.
+func Start(h Handler, minValue int) (*Probe, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise the locked memory limit: %w", err)
 	}
@@ -86,7 +89,7 @@ func Start(h Handler) (*Probe, error) {
 		handler: h, failed: make(chan error, 1), quit: make(chan struct{}),
 		execs: make(chan int, 4096), seen: map[fileID]bool{}, reported: map[[problemSize]byte]bool{},
 	}
-	if err := p.load(); err != nil {
+	if err := p.load(minValue); err != nil {
 		p.close()
 		return nil, err
 	}
@@ -104,7 +107,7 @@ func Start(h Handler) (*Probe, error) {
 	return p, nil
 }
 
-func (p *Probe) load() error {
+func (p *Probe) load(minValue int) error {
 	spec, err := loadProbe()
 	if err != nil {
 		return err
@@ -114,6 +117,9 @@ func (p *Probe) load() error {
 		return err
 	}
 	if err := spec.Variables["pidns_inum"].Set(uint32(ns.Sys().(*syscall.Stat_t).Ino)); err != nil {
+		return err
+	}
+	if err := spec.Variables["min_value"].Set(uint32(minValue)); err != nil {
 		return err
 	}
 	if err := spec.LoadAndAssign(&p.objs, nil); err != nil {
@@ -152,7 +158,7 @@ func (p *Probe) followConnections() error {
 // Failed receives an error if the probe stops working before Stop.
 func (p *Probe) Failed() <-chan error { return p.failed }
 
-// Hooked is the number of files hooked, and Missed the number that should have been but failed.
+// Hooked is the number of programs and libraries hooked, and Missed the number that should have been but failed.
 func (p *Probe) Hooked() int { return int(p.hooked.Load()) }
 func (p *Probe) Missed() int { return int(p.missed.Load()) }
 
@@ -212,11 +218,18 @@ func (p *Probe) dispatch(b []byte, now time.Time) {
 	}
 	from := origin(u64(b), u32(b[8:]), b[16:32])
 	conn := u64(b[32:])
-	switch u32(b[40:]) {
-	case kindWrite:
+	switch kind := u32(b[40:]); kind {
+	case kindWrite, kindGoWrite, kindField:
+		source, name := OpenSSL, []byte(nil)
+		if kind == kindGoWrite {
+			source = GoTLS
+		} else if kind == kindField {
+			source = GoHPACK
+			name, _, _ = bytes.Cut(b[56:72], []byte{0})
+		}
 		if n := int(u32(b[48:])); n <= len(b)-headerSize {
 			p.handler.Handle(&Event{
-				Origin: from, Time: now, Conn: conn,
+				Origin: from, Source: source, Name: name, Time: now, Conn: conn,
 				Offset: u32(b[44:]), Truncated: u32(b[52:]) != 0, Data: b[headerSize : headerSize+n],
 			})
 		}
@@ -235,8 +248,8 @@ func (p *Probe) dispatch(b []byte, now time.Time) {
 			if from.PID != 0 {
 				p.enqueue(int(from.PID))
 			}
-			ip := netip.AddrFrom16([16]byte(b[56:72])).Unmap()
-			p.handler.Connect(from, u16(b[74:]), netip.AddrPortFrom(ip, u16(b[72:])))
+			ip := netip.AddrFrom16([16]byte(b[headerSize : headerSize+16])).Unmap()
+			p.handler.Connect(from, u16(b[headerSize+18:]), netip.AddrPortFrom(ip, u16(b[headerSize+16:])))
 		}
 	}
 }
@@ -328,7 +341,7 @@ func (p *Probe) inspectAll() error {
 // Python wheels bundle copies named like libssl-1e6df745.so.1.1. NSS's libssl3.so is something else.
 var libssl = regexp.MustCompile(`^libssl(-[^/]*)?\.so`)
 
-// inspect hooks the OpenSSL that a process uses. It opens files through /proc
+// inspect hooks the TLS code that a process uses. It opens files through /proc
 // links that lead to the exact inode in use, which works in containers and after
 // an upgrade has deleted the file.
 func (p *Probe) inspect(pid int) {
@@ -378,6 +391,9 @@ func (p *Probe) hook(name string, isLibssl bool) {
 		return
 	}
 	opts := &link.UprobeOptions{Cookie: uint64(len(p.seen))}
+	if !isLibssl && p.hookGo(f, exe, opts.Cookie) {
+		p.hooked.Add(1)
+	}
 	attach := func(symbol string, prog *ebpf.Program) error {
 		l, err := exe.Uprobe(symbol, prog, opts)
 		if err == nil {
@@ -401,6 +417,28 @@ func (p *Probe) hook(name string, isLibssl bool) {
 		return
 	}
 	p.hooked.Add(1)
+}
+
+// hookGo reports whether f is a Go program that it hooked. A Go program it can't
+// hook is not counted as missed, because its connections make it blind.
+func (p *Probe) hookGo(f *os.File, exe *link.Executable, cookie uint64) bool {
+	found, err := findGo(f)
+	if err != nil || len(found[goWrite]) == 0 {
+		return false
+	}
+	for name, prog := range map[string]*ebpf.Program{
+		goClient: p.objs.GoClient, goServer: p.objs.GoServer, goWrite: p.objs.GoWrite, goWriteField: p.objs.GoWriteField,
+	} {
+		for _, offset := range found[name] {
+			l, err := exe.Uprobe("", prog, &link.UprobeOptions{Address: offset, Cookie: cookie})
+			if err != nil {
+				p.missed.Add(1)
+				return false
+			}
+			p.links = append(p.links, l)
+		}
+	}
+	return true
 }
 
 func (p *Probe) countUnlessGone(err error) {
