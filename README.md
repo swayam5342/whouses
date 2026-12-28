@@ -12,6 +12,7 @@
 [![Platform](https://img.shields.io/badge/platform-Linux%205.15%2B-4cb3f0?style=flat-square&logo=linux&logoColor=white&labelColor=0d3a55)](#prerequisites)
 [![Probes](https://img.shields.io/badge/probes-eBPF%20with%20CO--RE-4cb3f0?style=flat-square&logo=ebpf&logoColor=white&labelColor=0d3a55)](#how-it-works)
 [![Architectures](https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4cb3f0?style=flat-square&labelColor=0d3a55)](#prerequisites)
+[![Licence](https://img.shields.io/badge/licence-GPL--2.0--or--later-4cb3f0?style=flat-square&labelColor=0d3a55)](LICENSE)
 
 [Quick start](#running-the-tool) &nbsp;&middot;&nbsp; [Commands](#commands) &nbsp;&middot;&nbsp; [Verdicts](#verdicts-and-exit-codes) &nbsp;&middot;&nbsp; [Limits](#limits) &nbsp;&middot;&nbsp; [Overhead](OVERHEAD.md)
 
@@ -26,7 +27,7 @@
 | **Overview** | [How It Works](#how-it-works) &middot; [What It Can Read](#what-it-can-read) |
 | **Setup** | [Prerequisites](#prerequisites) &middot; [Running the Tool](#running-the-tool) |
 | **Use** | [Commands](#commands) &middot; [Options](#options) &middot; [Verdicts and Exit Codes](#verdicts-and-exit-codes) &middot; [Examples](#examples) |
-| **Reference** | [Limits](#limits) &middot; [Security](#security) &middot; [Architecture](#architecture) &middot; [Verification & Testing](#verification--testing) |
+| **Reference** | [Limits](#limits) &middot; [Security](#security) &middot; [Architecture](#architecture) &middot; [Licence](#licence) &middot; [Verification & Testing](#verification--testing) |
 
 <br>
 
@@ -79,9 +80,11 @@ Processes are grouped by container, then systemd unit, then program path and use
 
 ## Running the Tool
 
-**1. Build it, from the repository root**
+**1. Clone and build it**
 
 ```bash
+git clone https://github.com/swayam5342/whouses.git
+cd whouses
 CGO_ENABLED=0 GOOS=linux go build -o whouses ./cmd/whouses
 ```
 
@@ -345,6 +348,12 @@ What remains exposed:
 | [`internal/watch`](internal/watch) | Ties events, matches and coverage together. |
 | [`internal/report`](internal/report) | Verdicts, text and JSON. |
 | [`internal/state`](internal/state) | Saves an unfinished watch, without the key. |
+
+<br>
+
+## Licence
+
+`whouses` is free software: you can redistribute it and modify it under the terms of the [GNU General Public License](LICENSE), version 2 or, at your option, any later version. It comes with no warranty.
 
 <br>
 
