@@ -23,11 +23,16 @@ jobs:
       - run: go test -race -count=1 ./...
 
   probes:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t whouses-test test
       - name: The committed BPF objects match probe.c
+        if: runner.arch == 'X64' # the C headers are found by an amd64 path
         run: |
           docker run --rm -v "$PWD:/src" whouses-test go generate ./tlsprobe
           git diff --exit-code -- tlsprobe

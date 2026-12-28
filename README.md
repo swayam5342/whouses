@@ -25,7 +25,7 @@
 | | |
 | :--- | :--- |
 | **Overview** | [How It Works](#how-it-works) &middot; [What It Can Read](#what-it-can-read) |
-| **Setup** | [Prerequisites](#prerequisites) &middot; [Running the Tool](#running-the-tool) |
+| **Setup** | [Prerequisites](#prerequisites) &middot; [Running the Tool](#running-the-tool) &middot; [Option A: Release Binary (Recommended)](#option-a-release-binary-recommended) &middot; [Option B: From Source](#option-b-from-source) |
 | **Use** | [Commands](#commands) &middot; [Options](#options) &middot; [Verdicts and Exit Codes](#verdicts-and-exit-codes) &middot; [Examples](#examples) |
 | **Reference** | [Limits](#limits) &middot; [Security](#security) &middot; [Architecture](#architecture) &middot; [Licence](#licence) &middot; [Verification & Testing](#verification--testing) |
 
@@ -70,7 +70,7 @@ Processes are grouped by container, then systemd unit, then program path and use
 | **amd64 or arm64** | Always. |
 | **Root, in the host's PID namespace** | To see every process. |
 | **cgroup v2** | For container and systemd unit names in reports. |
-| **Go 1.27.4 or later** | To build. |
+| **Go 1.27.4 or later** | Only to build from source. |
 | **Docker** | Only to rebuild the BPF code or run the live tests. |
 
 > [!NOTE]
@@ -80,7 +80,17 @@ Processes are grouped by container, then systemd unit, then program path and use
 
 ## Running the Tool
 
-**1. Clone and build it**
+### Option A: Release Binary (Recommended)
+
+```bash
+ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fLO "https://github.com/swayam5342/whouses/releases/latest/download/whouses_linux_$ARCH.tar.gz"
+curl -fLO https://github.com/swayam5342/whouses/releases/latest/download/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "whouses_linux_$ARCH.tar.gz" whouses
+```
+
+### Option B: From Source
 
 ```bash
 git clone https://github.com/swayam5342/whouses.git
@@ -88,15 +98,17 @@ cd whouses
 CGO_ENABLED=0 GOOS=linux go build -o whouses ./cmd/whouses
 ```
 
-This makes one static binary of about 9 MB, with the BPF code inside.
+Either way you get one static binary, with the BPF code inside.
 
-**2. Check that a watch works on this host**
+### First Steps
+
+**1. Check that a watch works on this host**
 
 ```bash
 sudo ./whouses doctor
 ```
 
-**3. See who holds the key**
+**2. See who holds the key**
 
 ```bash
 sudo ./whouses scan
@@ -104,7 +116,7 @@ sudo ./whouses scan
 
 It asks for the key without showing it.
 
-**4. Watch who sends it**
+**3. Watch who sends it**
 
 ```bash
 sudo ./whouses check --key-stdin --watch 7d < key.txt
