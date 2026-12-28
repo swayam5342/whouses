@@ -9,6 +9,8 @@ import (
 	"slices"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/swayam5342/whouses/tlsprobe"
 )
 
 // To read any process's environment and files.
@@ -21,6 +23,35 @@ var watchPrivileges = append(slices.Clone(scanPrivileges), unix.CAP_BPF, unix.CA
 var broader = map[int]int{
 	unix.CAP_DAC_READ_SEARCH: unix.CAP_DAC_OVERRIDE,
 	unix.CAP_BPF:             unix.CAP_SYS_ADMIN, unix.CAP_PERFMON: unix.CAP_SYS_ADMIN, unix.CAP_CHECKPOINT_RESTORE: unix.CAP_SYS_ADMIN,
+}
+
+var capabilityNames = map[int]string{
+	unix.CAP_SYS_PTRACE: "CAP_SYS_PTRACE", unix.CAP_DAC_READ_SEARCH: "CAP_DAC_READ_SEARCH", unix.CAP_BPF: "CAP_BPF",
+	unix.CAP_PERFMON: "CAP_PERFMON", unix.CAP_CHECKPOINT_RESTORE: "CAP_CHECKPOINT_RESTORE",
+}
+
+func privilegesToWatch() []int {
+	if tlsprobe.NeedsAdmin() {
+		return append(slices.Clone(watchPrivileges), unix.CAP_SYS_ADMIN)
+	}
+	return watchPrivileges
+}
+
+// missingPrivileges names those that this process has neither narrowly nor broadly.
+func missingPrivileges(need []int) ([]string, error) {
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var sets [2]unix.CapUserData
+	if err := unix.Capget(&header, &sets[0]); err != nil {
+		return nil, fmt.Errorf("read privileges: %w", err)
+	}
+	has := func(c int) bool { return sets[c/32].Effective&(1<<(c%32)) != 0 }
+	var missing []string
+	for _, c := range need {
+		if b, ok := broader[c]; !has(c) && !(ok && has(b)) {
+			missing = append(missing, capabilityNames[c])
+		}
+	}
+	return missing, nil
 }
 
 // dropPrivileges gives up root's other capabilities for good. They belong to

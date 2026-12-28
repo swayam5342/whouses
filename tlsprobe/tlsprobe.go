@@ -4,6 +4,7 @@ package tlsprobe
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,7 +70,8 @@ type Probe struct {
 	discovery, reading sync.WaitGroup
 
 	// Used by one goroutine at a time.
-	seen     map[fileID]bool
+	seen     map[fileID][]Use // without PIDs
+	note     func(Use)        // for Survey; otherwise nil
 	links    []link.Link
 	lost     uint64
 	reported map[[problemSize]byte]bool
@@ -91,20 +94,50 @@ func NeedsAdmin() bool { return features.HaveBPFLinkUprobeMulti() != nil }
 // each. The exception is :authority. Of :method it passes on the name alone.
 func Start(h Handler, values [][]byte) (*Probe, error) { return start(h, values, !NeedsAdmin()) }
 
-func start(h Handler, values [][]byte, multi bool) (*Probe, error) {
-	f, err := newFilter(values)
+// Use is TLS code in a running process.
+type Use struct {
+	PID   int
+	Stack string // which library
+	Err   error  // why it is not hooked; nil if it is
+}
+
+const (
+	stackOpenSSL = "OpenSSL"
+	stackNGHTTP2 = "nghttp2, for HTTP/2 over OpenSSL"
+	stackGo      = "Go"
+	stackUnknown = "unknown"
+)
+
+var errUnsupported = errors.New("not supported")
+
+// Survey attaches every probe for a moment and returns the TLS code that it
+// recognised. Nothing that the probes capture is read.
+func Survey() ([]Use, error) {
+	var nothing [32]byte
+	rand.Read(nothing[:]) // no header value contains this
+	p, err := prepare(nil, [][]byte{nothing[:]}, !NeedsAdmin())
 	if err != nil {
 		return nil, err
 	}
-	if err := rlimit.RemoveMemlock(); err != nil {
-		return nil, fmt.Errorf("raise the locked memory limit: %w", err)
+	defer p.Stop()
+	var uses []Use
+	known := map[string]bool{}
+	p.note = func(u Use) {
+		// A program can contain a library and also load it.
+		if id := fmt.Sprint(u); !known[id] {
+			known[id] = true
+			uses = append(uses, u)
+		}
 	}
-	p := &Probe{
-		multi: multi, handler: h, failed: make(chan error, 1), quit: make(chan struct{}),
-		execs: make(chan int, 4096), seen: map[fileID]bool{}, reported: map[[problemSize]byte]bool{},
+	if err := p.inspectAll(); err != nil {
+		return nil, err
 	}
-	if err := p.load(f); err != nil {
-		p.close()
+	return uses, p.followConnections()
+}
+
+func start(h Handler, values [][]byte, multi bool) (*Probe, error) {
+	p, err := prepare(h, values, multi)
+	if err != nil {
 		return nil, err
 	}
 	p.reading.Go(p.read)
@@ -118,6 +151,26 @@ func start(h Handler, values [][]byte, multi bool) (*Probe, error) {
 		return nil, err
 	}
 	p.discovery.Go(p.discover)
+	return p, nil
+}
+
+// prepare loads the programs without hooking anything yet.
+func prepare(h Handler, values [][]byte, multi bool) (*Probe, error) {
+	f, err := newFilter(values)
+	if err != nil {
+		return nil, err
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return nil, fmt.Errorf("raise the locked memory limit: %w", err)
+	}
+	p := &Probe{
+		multi: multi, handler: h, failed: make(chan error, 1), quit: make(chan struct{}),
+		execs: make(chan int, 4096), seen: map[fileID][]Use{}, reported: map[[problemSize]byte]bool{},
+	}
+	if err := p.load(f); err != nil {
+		p.close()
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -359,20 +412,34 @@ func (p *Probe) inspectAll() error {
 }
 
 // Python wheels bundle copies named like libssl-1e6df745.so.1.1. NSS's libssl3.so is something else.
-var (
-	libssl  = regexp.MustCompile(`^libssl(-[^/]*)?\.so`)
-	nghttp2 = regexp.MustCompile(`^libnghttp2(-[^/]*)?\.so`)
-)
+var libraries = []struct {
+	file  *regexp.Regexp
+	kind  fileKind
+	stack string
+}{
+	{regexp.MustCompile(`^libssl(-[^/]*)?\.so`), opensslLibrary, stackOpenSSL},
+	{regexp.MustCompile(`^libnghttp2(-[^/]*)?\.so`), nghttp2Library, stackNGHTTP2},
+	{regexp.MustCompile(`^libgnutls(-[^/]*)?\.so`), unsupported, "GnuTLS"},
+	{regexp.MustCompile(`^libssl3\.so`), unsupported, "NSS"},
+}
 
 // inspect hooks the TLS code that a process uses. It opens files through /proc
 // links that lead to the exact inode in use, which works in containers and after
 // an upgrade has deleted the file.
 func (p *Probe) inspect(pid int) {
-	p.hook(fmt.Sprintf("/proc/%d/exe", pid), program)
+	report := func(uses ...Use) {
+		for _, u := range uses {
+			if p.note != nil {
+				u.PID = pid
+				p.note(u)
+			}
+		}
+	}
+	report(p.hook(fmt.Sprintf("/proc/%d/exe", pid), program)...)
 
 	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
 	if err != nil {
-		p.countUnlessGone(err)
+		report(p.unopened(err)...)
 		return
 	}
 	for line := range strings.Lines(string(maps)) {
@@ -380,18 +447,16 @@ func (p *Probe) inspect(pid int) {
 		if len(f) < 6 || !strings.Contains(f[1], "x") {
 			continue
 		}
-		var k fileKind
-		switch base := path.Base(f[5]); {
-		case libssl.MatchString(base):
-			k = opensslLibrary
-		case nghttp2.MatchString(base):
-			k = nghttp2Library
-		default:
-			continue
-		}
-		var from, to uint64
-		if _, err := fmt.Sscanf(f[0], "%x-%x", &from, &to); err == nil {
-			p.hook(fmt.Sprintf("/proc/%d/map_files/%x-%x", pid, from, to), k)
+		for _, l := range libraries {
+			if !l.file.MatchString(path.Base(f[5])) {
+				continue
+			}
+			var from, to uint64
+			if l.kind == unsupported {
+				report(Use{Stack: l.stack, Err: errUnsupported})
+			} else if _, err := fmt.Sscanf(f[0], "%x-%x", &from, &to); err == nil {
+				report(p.hook(fmt.Sprintf("/proc/%d/map_files/%x-%x", pid, from, to), l.kind)...)
+			}
 		}
 	}
 }
@@ -402,57 +467,59 @@ const (
 	program fileKind = iota // may contain any of the libraries
 	opensslLibrary
 	nghttp2Library
+	unsupported
 )
 
-// hook attaches to a file once, however many processes use it.
+// hook attaches to a file once, however many processes use it, and returns the TLS code in it.
 // shortcut: hooks stay until Stop and keep removed container layers on disk until
 // then; detach unused files if that matters on hosts with many short-lived images.
-func (p *Probe) hook(name string, kind fileKind) {
+func (p *Probe) hook(name string, kind fileKind) []Use {
 	f, err := os.Open(name)
 	if err != nil {
-		p.countUnlessGone(err)
-		return
+		return p.unopened(err)
 	}
 	defer f.Close()
 	var st syscall.Stat_t
 	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
-		p.missed.Add(1)
-		return
+		return p.miss(stackUnknown, err)
 	}
 	id := fileID{uint64(st.Dev), st.Ino, st.Size, st.Mtim, st.Ctim}
-	if p.seen[id] {
-		return
+	uses, done := p.seen[id]
+	if !done {
+		p.seen[id] = nil // counts for the cookie
+		uses = p.hookFile(f, kind, uint64(len(p.seen)))
+		p.seen[id] = uses
 	}
-	p.seen[id] = true
+	return uses
+}
 
+func (p *Probe) hookFile(f *os.File, kind fileKind, cookie uint64) (uses []Use) {
 	exe, err := link.OpenExecutable(fmt.Sprintf("/proc/self/fd/%d", f.Fd()))
 	if err != nil {
-		p.missed.Add(1)
-		return
+		return p.miss(stackUnknown, err)
 	}
-	cookie := uint64(len(p.seen))
-	hooked := false
-	if kind == program && p.hookGo(f, exe, cookie) {
-		hooked = true
+	if kind == program {
+		uses = p.hookGo(f, exe, cookie)
 	}
-	for _, library := range []fileKind{opensslLibrary, nghttp2Library} {
-		if kind != program && kind != library {
+	for _, l := range libraries {
+		if l.kind == unsupported || kind != program && kind != l.kind {
 			continue
 		}
-		err := p.hookLibrary(exe, library, cookie)
+		err := p.hookLibrary(exe, l.kind, cookie)
 		// ErrNotSupported means the symbol is only imported, so the library is hooked instead.
 		if kind == program && (errors.Is(err, link.ErrNoSymbol) || errors.Is(err, link.ErrNotSupported)) {
 			continue
 		}
 		if err != nil {
-			p.missed.Add(1)
+			uses = append(uses, p.miss(l.stack, err)...)
 			continue
 		}
-		hooked = true
+		uses = append(uses, Use{Stack: l.stack})
 	}
-	if hooked {
+	if slices.ContainsFunc(uses, func(u Use) bool { return u.Err == nil }) {
 		p.hooked.Add(1)
 	}
+	return uses
 }
 
 // hookLibrary attaches to the functions of one library. The first is in every
@@ -515,28 +582,41 @@ func (p *Probe) attach(exe *link.Executable, symbol string, offset uint64, prog 
 	return nil
 }
 
-// hookGo reports whether f is a Go program that it hooked. A Go program it can't
-// hook is not counted as missed, because its connections make it blind.
-func (p *Probe) hookGo(f *os.File, exe *link.Executable, cookie uint64) bool {
+// hookGo hooks f if it is a Go program with TLS. One whose functions can't be
+// found is not counted as missed, because its connections make it blind.
+func (p *Probe) hookGo(f *os.File, exe *link.Executable, cookie uint64) []Use {
 	found, err := findGo(f)
+	if errors.Is(err, errOldGo) || errors.Is(err, errUnknownGo) {
+		return []Use{{Stack: stackGo, Err: err}}
+	}
 	if err != nil || len(found[goWrite]) == 0 {
-		return false
+		return nil
 	}
 	for name, prog := range map[string]*ebpf.Program{
 		goClient: p.objs.GoClient, goServer: p.objs.GoServer, goWrite: p.objs.GoWrite, goWriteField: p.objs.GoWriteField,
 	} {
 		for _, offset := range found[name] {
-			if p.attach(exe, "", offset, prog, cookie) != nil {
-				p.missed.Add(1)
-				return false
+			if err := p.attach(exe, "", offset, prog, cookie); err != nil {
+				return p.miss(stackGo, err)
 			}
 		}
 	}
-	return true
+	return []Use{{Stack: stackGo}}
 }
 
-func (p *Probe) countUnlessGone(err error) {
-	if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ESRCH) {
-		p.missed.Add(1)
+func (p *Probe) miss(stack string, err error) []Use {
+	p.missed.Add(1)
+	return []Use{{Stack: stack, Err: err}}
+}
+
+// unopened counts a file or process that could not be read, unless it is gone.
+func (p *Probe) unopened(err error) []Use {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return nil
 	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err // the path has the PID in it, which would split groups
+	}
+	return p.miss(stackUnknown, err)
 }

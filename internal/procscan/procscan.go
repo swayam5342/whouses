@@ -41,7 +41,7 @@ func Scan(proc string, self int, set *needle.Set) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	r := Result{Gaps: gaps(proc)}
+	r := Result{Gaps: Gaps(proc)}
 	var buf []byte
 	defer func() { clear(buf[:cap(buf)]) }()
 
@@ -121,7 +121,8 @@ func unlessGone(err error) error {
 	return err
 }
 
-func gaps(proc string) []string {
+// Gaps returns the reasons why proc may not show every process on the host.
+func Gaps(proc string) []string {
 	var g []string
 	if _, err := os.Stat(filepath.Join(proc, "1")); err != nil {
 		g = append(g, "hidden-processes")

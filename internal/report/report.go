@@ -189,7 +189,7 @@ var gapText = map[string]string{
 	"hidden-processes": "pid 1 is not visible, so /proc is probably hiding other users' processes (hidepid)",
 	"pid-namespace":    "not in the host PID namespace, so processes outside this namespace (container or WSL distribution) are missing",
 	"lost-writes":      "some traffic was not captured, and the process could not be recorded",
-	"attach-failed":    "some programs that use OpenSSL could not be hooked",
+	"attach-failed":    "some programs could not be hooked; whouses doctor shows which of those still running",
 	"ended-early":      "the watch was stopped before its full length",
 }
 

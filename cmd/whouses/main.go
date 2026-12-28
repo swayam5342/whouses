@@ -19,7 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"github.com/swayam5342/whouses/internal/coverage"
@@ -39,6 +38,7 @@ const (
 const usage = `whouses scan  --key-stdin [options]
 whouses check --key-stdin --watch 7d [options]
 whouses rotate --old-key-file F --new-key-file F --watch 7d [options]
+whouses doctor
 
 scan lists the processes on this host that hold a key you already have. check
 first watches what programs send over TLS, then scans, and lists the
@@ -52,6 +52,10 @@ rotate shows each program as OLD (sent only the old key), MIXED (sent both, and
 the old one last or too recently), SWITCHED (sent the new key, and not the old one
 for the --settle time), NEW (sent only the new key, but was watched for less than
 that) or UNSEEN (holds a key, but sent neither). Its verdict is about the old key.
+
+doctor needs no key. It attaches the probes for a moment, and shows whether a watch
+works on this host and which running programs it could read. It exits with 1 if a
+watch would not work.
 
   --watch TIME     how long to watch, such as 90m, 12h or 7d (check and rotate)
   --key-stdin      read the key from standard input (scan and check)
@@ -113,8 +117,11 @@ func main() {
 		return
 	}
 	// Arguments are never echoed below: one of them may be a mistyped key.
+	if len(args) > 0 && args[0] == "doctor" {
+		os.Exit(doctor(args[1:]))
+	}
 	if len(args) == 0 || args[0] != "scan" && args[0] != "check" && args[0] != "rotate" {
-		fmt.Fprintln(os.Stderr, "whouses: the commands so far are scan, check and rotate; see whouses --help")
+		fmt.Fprintln(os.Stderr, "whouses: the commands are scan, check, rotate and doctor; see whouses --help")
 		os.Exit(1)
 	}
 	os.Exit(run(args[0], args[1:]))
@@ -197,11 +204,9 @@ func run(command string, args []string) int {
 	}
 
 	if !*keepPrivileges {
-		need := watchPrivileges
-		if command == "scan" {
-			need = scanPrivileges
-		} else if tlsprobe.NeedsAdmin() {
-			need = append(slices.Clone(need), unix.CAP_SYS_ADMIN)
+		need := scanPrivileges
+		if command != "scan" {
+			need = privilegesToWatch()
 		}
 		// Before the key is read, because this starts the program again.
 		if err := dropPrivileges(need); err != nil {

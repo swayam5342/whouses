@@ -27,7 +27,11 @@ const (
 // maxShift is how much C code may come before Go's.
 const maxShift = 1 << 20
 
-var errNotGo = errors.New("not a Go program that can be hooked")
+var (
+	errNotGo     = errors.New("not a Go program that uses TLS")
+	errOldGo     = errors.New("built with Go before 1.17 (1.18 on arm64)")
+	errUnknownGo = errors.New("its functions could not be located")
+)
 
 // findGo returns the file offsets of the functions to hook. It reads the table
 // that Go keeps for stack traces, which stripping leaves in place.
@@ -42,7 +46,7 @@ func findGo(file io.ReaderAt) (map[string][]uint64, error) {
 		return nil, errNotGo
 	}
 	info, err := buildinfo.Read(file)
-	if err != nil || !usesRegisters(info.GoVersion, runtime.GOARCH) {
+	if err != nil {
 		return nil, errNotGo
 	}
 	data, err := f.Sections[i].Data()
@@ -70,6 +74,9 @@ func findGo(file io.ReaderAt) (map[string][]uint64, error) {
 	if len(hooks) == 0 {
 		return nil, errNotGo
 	}
+	if !usesRegisters(info.GoVersion, runtime.GOARCH) {
+		return nil, errOldGo
+	}
 	// The table holds offsets from the first Go function. That is the start of
 	// .text only if no C code was linked in, and a stripped file doesn't say.
 	shift, ok := findShift(hooks, sample, maxShift, func(addr uint64, b []byte) int {
@@ -80,7 +87,7 @@ func findGo(file io.ReaderAt) (map[string][]uint64, error) {
 		return n
 	})
 	if !ok {
-		return nil, errNotGo
+		return nil, errUnknownGo
 	}
 	found := map[string][]uint64{}
 	for _, addr := range hooks {
