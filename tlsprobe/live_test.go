@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -36,6 +37,12 @@ func client() {
 	s.EnableHTTP2 = true
 	s.StartTLS()
 	fmt.Println(s.URL)
+	// Collecting garbage interrupts goroutines, which makes Go functions start again.
+	go func() {
+		for {
+			runtime.GC()
+		}
+	}()
 	for in := bufio.NewReader(os.Stdin); ; {
 		line, err := in.ReadString('\n')
 		if err != nil {

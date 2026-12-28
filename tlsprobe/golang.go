@@ -7,6 +7,7 @@ import (
 	"debug/buildinfo"
 	"debug/elf"
 	"debug/gosym"
+	"encoding/binary"
 	"errors"
 	"io"
 	"regexp"
@@ -33,7 +34,7 @@ var (
 	errUnknownGo = errors.New("its functions could not be located")
 )
 
-// findGo returns the file offsets of the functions to hook. It reads the table
+// findGo returns the file offsets at which to hook each function. It reads the table
 // that Go keeps for stack traces, which stripping leaves in place.
 func findGo(file io.ReaderAt) (map[string][]uint64, error) {
 	f, err := elf.NewFile(file)
@@ -79,19 +80,26 @@ func findGo(file io.ReaderAt) (map[string][]uint64, error) {
 	}
 	// The table holds offsets from the first Go function. That is the start of
 	// .text only if no C code was linked in, and a stripped file doesn't say.
-	shift, ok := findShift(hooks, sample, maxShift, func(addr uint64, b []byte) int {
+	read := func(addr uint64, b []byte) int {
 		if addr < text.Addr {
 			return 0
 		}
 		n, _ := text.ReadAt(b, int64(addr-text.Addr))
 		return n
-	})
+	}
+	shift, ok := findShift(hooks, sample, maxShift, read)
 	if !ok {
 		return nil, errUnknownGo
 	}
 	found := map[string][]uint64{}
+	var b [checkStack]byte
 	for _, addr := range hooks {
-		found[names[addr]] = append(found[names[addr]], addr+shift-text.Addr+text.Offset)
+		// A function starts again after its stack has grown or its goroutine was
+		// interrupted, so a probe on its first instruction would count some calls
+		// twice. After the check, the arguments are still in their registers.
+		start := addr + shift
+		start += uint64(stackCheck(b[:read(start, b[:])]))
+		found[names[addr]] = append(found[names[addr]], start-text.Addr+text.Offset)
 	}
 	return found, nil
 }
@@ -100,8 +108,8 @@ func findGo(file io.ReaderAt) (map[string][]uint64, error) {
 // of all functions, begin as Go functions do. A probe anywhere else could split
 // an instruction and crash the program. Some functions have no such beginning.
 func findShift(hooks, sample []uint64, limit uint64, read func(addr uint64, b []byte) int) (uint64, bool) {
-	var b [12]byte
-	begins := func(addr uint64) bool { return isGoEntry(b[:read(addr, b[:])]) }
+	var b [checkStack]byte
+	begins := func(addr uint64) bool { return stackCheck(b[:read(addr, b[:])]) > 0 }
 	for shift := uint64(0); shift <= limit; shift += 16 {
 		if slices.ContainsFunc(hooks, func(a uint64) bool { return !begins(a + shift) }) {
 			continue
@@ -119,17 +127,43 @@ func findShift(hooks, sample []uint64, limit uint64, read func(addr uint64, b []
 	return 0, false
 }
 
-// isGoEntry recognises the check for stack space that begins a Go function.
-func isGoEntry(b []byte) bool {
+// checkStack is enough bytes for the longest check that stackCheck recognises.
+const checkStack = 24
+
+// stackCheck returns the length of the check for stack space that begins a Go
+// function, or 0 if b does not begin with one.
+func stackCheck(b []byte) int {
 	if runtime.GOARCH == "arm64" {
-		return bytes.HasPrefix(b, []byte{0x90, 0x0b, 0x40, 0xf9}) // MOVD 16(g), R16
+		if !bytes.HasPrefix(b, []byte{0x90, 0x0b, 0x40, 0xf9}) { // MOVD 16(g), R16
+			return 0
+		}
+		for i := 4; i+4 <= len(b); i += 4 {
+			if binary.LittleEndian.Uint32(b[i:])&0xff00001f == 0x54000009 { // BLS
+				return i + 4
+			}
+		}
+		return 0
 	}
-	if bytes.HasPrefix(b, []byte{0x49, 0x3b, 0x66, 0x10}) { // CMPQ SP, 16(R14)
-		return true
+	n := 0
+	compare := []byte{0x49, 0x3b, 0x66, 0x10} // CMPQ SP, 16(R14)
+	if bytes.HasPrefix(b, []byte{0x4c, 0x8d, 0x64, 0x24}) {
+		n = 5 // LEAQ -n(SP), R12 with one byte for n
+	} else if bytes.HasPrefix(b, []byte{0x4c, 0x8d, 0xa4, 0x24}) {
+		n = 8 // the same with four
 	}
-	large := []byte{0x4d, 0x3b, 0x66, 0x10} // CMPQ R12, 16(R14), after LEAQ -n(SP), R12
-	return len(b) >= 12 && (bytes.HasPrefix(b, []byte{0x4c, 0x8d, 0x64, 0x24}) && bytes.Equal(b[5:9], large) ||
-		bytes.HasPrefix(b, []byte{0x4c, 0x8d, 0xa4, 0x24}) && bytes.Equal(b[8:12], large))
+	if n > 0 {
+		compare[0] = 0x4d // CMPQ R12, 16(R14)
+	}
+	if len(b) < n || !bytes.HasPrefix(b[n:], compare) {
+		return 0
+	}
+	n += len(compare)
+	if bytes.HasPrefix(b[n:], []byte{0x76}) { // JBE, near
+		return n + 2
+	} else if bytes.HasPrefix(b[n:], []byte{0x0f, 0x86}) { // JBE, far
+		return n + 6
+	}
+	return 0
 }
 
 var goMinor = regexp.MustCompile(`\bgo1\.(\d+)`)
