@@ -772,6 +772,18 @@ func TestCheckFindsGoSenders(t *testing.T) {
 	}
 }
 
+// A client's encoder can get the address of one that a server has freed.
+func TestClientAfterAServerAtTheSameAddress(t *testing.T) {
+	key := live(t)
+	cl := start(t, nil, "goxnet", "reuse")
+	w := check(t, key, "--watch", "1h", "--json")
+	cl.send(t, key)
+	r := w.stopJSON(t)
+	if len(r.Sending) != 1 || r.Sending[0].Hosts["reused.test"] != 1 {
+		t.Errorf("sending: %+v", r.Sending)
+	}
+}
+
 // After the first request HPACK sends only a table reference in place of the key.
 func TestCheckFindsGoHTTP2AttachedAfterTheFirstRequest(t *testing.T) {
 	key := live(t)

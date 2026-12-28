@@ -491,15 +491,19 @@ static __always_inline int is_method(u64 start)
 	return start == NAME8(':', 'm', 'e', 't', 'h', 'o', 'd', 0);
 }
 
+static __always_inline int is_authority(u64 start)
+{
+	return start == NAME8(':', 'a', 'u', 't', 'h', 'o', 'r', 'i');
+}
+
 // field captures a header of a request if its value contains a form of the key.
 // Of the others it passes on only :authority, and that there was a :method.
 static __always_inline int field(u32 kind, u64 conn, const char *name, u64 value, u64 len)
 {
 	u64 start = *(u64 *)name;
-	int authority = start == NAME8(':', 'a', 'u', 't', 'h', 'o', 'r', 'i');
 	if (is_method(start)) {
 		len = 0;
-	} else if (!authority) {
+	} else if (!is_authority(start)) {
 		u64 searched = len > MAX_SEARCHED ? MAX_SEARCHED : len;
 		int result = search(value, searched);
 		if (result == UNREADABLE)
@@ -552,11 +556,11 @@ int go_write_field(struct regs *ctx)
 	if (read_name(name, GO2(ctx), GO3(ctx)))
 		return 0;
 	// The first header tells which side this encoder is on. Its address may have
-	// belonged to the other side before.
+	// belonged to the other side before. Clients in Go begin with :authority.
 	u64 start = *(u64 *)name;
 	if (start == NAME8(':', 's', 't', 'a', 't', 'u', 's', 0))
 		return new_server(encoder);
-	if (is_method(start)) {
+	if (is_method(start) || is_authority(start)) {
 		struct session s = session_of(encoder);
 		bpf_map_delete_elem(&servers, &s);
 	}
