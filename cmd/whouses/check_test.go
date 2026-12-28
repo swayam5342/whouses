@@ -5,9 +5,17 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +27,8 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+
+	"github.com/swayam5342/whouses/internal/report"
 )
 
 // live marks a test that attaches real probes. Such tests use their own key, so
@@ -53,7 +63,7 @@ type watching struct {
 func check(t *testing.T, key string, args ...string) *watching {
 	t.Helper()
 	w := &watching{drained: make(chan struct{})}
-	w.cmd = exec.Command(os.Args[0], append([]string{"check", "--key-stdin", "--state-dir", state(t)}, args...)...)
+	w.cmd = exec.Command(os.Args[0], append([]string{"check", "--key-stdin", "--state-dir", stateDir(t)}, args...)...)
 	w.cmd.Env = []string{asCLI + "=1"}
 	w.cmd.Stdin = strings.NewReader(key)
 	w.cmd.Stdout = &w.stdout
@@ -239,7 +249,7 @@ func TestCheckReportsWritesTooLongToCapture(t *testing.T) {
 s.sendall(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 40000\r\n\r\n" + b"x" * 20000 + key)`, url)
 	w := check(t, key, "--watch", "1h")
 	cl.send(t, key)
-	want(t, w.stop(), 12, "longer than 16 KiB")
+	want(t, w.stop(), 12, "BLIND", "truncated")
 }
 
 // copyLibssl makes an OpenSSL file that nothing has loaded, so nothing has hooked it.
@@ -267,6 +277,24 @@ func TestCheckHooksOpenSSLLoadedDuringTheWatch(t *testing.T) {
 	time.Sleep(3 * time.Second) // the last look at a new process is a second after exec
 	cl.send(t, key)
 	want(t, w.stop(), 10, "SENDING", "x1\n")
+}
+
+// A short-lived program may be the only user of its OpenSSL, as in a cron job's
+// container, and be gone before the second look at it.
+func TestCheckSeesShortLivedProgramsWithTheirOwnOpenSSL(t *testing.T) {
+	key := live(t)
+	ip, port, _, _ := outbound(t, false)
+	dir := t.TempDir()
+	copyLibssl(t, dir)
+	w := check(t, key, "--watch", "1h")
+	for range 3 {
+		cmd := exec.Command("curl", "-sk", "--http1.1", "--max-time", "0.08", "-K", "-", "https://"+ip+":"+port)
+		cmd.Env = append(os.Environ(), "LD_LIBRARY_PATH="+dir)
+		cmd.Stdin = strings.NewReader(curlConfig(key))
+		cmd.Run() // times out, because the server is slower
+		time.Sleep(300 * time.Millisecond)
+	}
+	want(t, w.stop(), 10, "SENDING", "curl")
 }
 
 func TestCheckHooksDeletedOpenSSL(t *testing.T) {
@@ -379,7 +407,7 @@ func TestCheckRejectsBadOptions(t *testing.T) {
 		"--watch on a scan": {[]string{"scan", "--key-stdin", "--watch", "1h"}, "see whouses"},
 		"signing key":       {[]string{"check", "--key-stdin", "--watch", "1h", "--kind", "signing"}, "use scan"},
 	} {
-		r := cli(t, key, nil, append(c.args, "--state-dir", state(t))...)
+		r := cli(t, key, nil, append(c.args, "--state-dir", stateDir(t))...)
 		if r.code != 1 || r.stdout != "" || !strings.Contains(r.stderr, c.say) {
 			t.Errorf("%s: exit %d, stderr %q; want exit 1 mentioning %q", name, r.code, r.stderr, c.say)
 		}
@@ -391,7 +419,7 @@ func TestCheckWithoutPrivilegesFails(t *testing.T) {
 	if os.Getuid() == 0 {
 		attr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
 	}
-	r := cli(t, key, attr, "check", "--key-stdin", "--watch", "1s", "--state-dir", state(t))
+	r := cli(t, key, attr, "check", "--key-stdin", "--watch", "1s", "--state-dir", stateDir(t))
 	want(t, r, 1, "needs root")
 }
 
@@ -404,5 +432,231 @@ func TestParseWatch(t *testing.T) {
 		if got != want || (err != nil) != (want == 0) {
 			t.Errorf("%q: %v, %v; want %v", in, got, err, want)
 		}
+	}
+}
+
+// outbound is a server on this host's own address, which is not loopback, so
+// connections to it count as leaving the host. It passes on each Authorization header.
+func outbound(t *testing.T, http2 bool) (ip, port, ca string, sent chan string) {
+	t.Helper()
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.IsGlobalUnicast() && n.IP.To4() != nil {
+			ip = n.IP.String()
+		}
+	}
+	if ip == "" {
+		t.Fatal("this host has only loopback addresses")
+	}
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	valid := x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	root, leaf := valid, valid
+	root.IsCA, root.BasicConstraintsValid, root.KeyUsage = true, true, x509.KeyUsageCertSign
+	root.Subject.CommonName = "whouses test CA"
+	leaf.IPAddresses = []net.IP{net.ParseIP(ip)}
+	rootDER, err1 := x509.CreateCertificate(rand.Reader, &root, &root, &caKey.PublicKey, caKey)
+	leafDER, err2 := x509.CreateCertificate(rand.Reader, &leaf, &root, &leafKey.PublicKey, caKey)
+	ca = filepath.Join(t.TempDir(), "ca.der")
+	l, err3 := net.Listen("tcp4", ip+":0")
+	if err := errors.Join(err1, err2, err3, os.WriteFile(ca, rootDER, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	sent = make(chan string, 100)
+	s := &httptest.Server{Listener: l, EnableHTTP2: http2, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent <- r.Header.Get("Authorization")
+		time.Sleep(200 * time.Millisecond)
+	})}}
+	s.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}}}
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	_, port, _ = net.SplitHostPort(l.Addr().String())
+	return ip, port, ca, sent
+}
+
+func (w *watching) stopJSON(t *testing.T) report.Report {
+	t.Helper()
+	r := w.stop()
+	var got report.Report
+	if err := json.Unmarshal([]byte(r.stdout), &got); err != nil {
+		t.Fatalf("exit %d, %v", r.code, err)
+	}
+	return got
+}
+
+func blindReason(r report.Report, pid int) (reasons []string) {
+	for _, g := range r.Blind {
+		for _, p := range g.Processes {
+			if p.PID == pid {
+				reasons = append(reasons, g.Reason)
+			}
+		}
+	}
+	return reasons
+}
+
+func TestReadableClientIsNotBlind(t *testing.T) {
+	key := live(t)
+	ip, port, _, _ := outbound(t, false)
+	py := start(t, nil, "python3", "-c", pythonGet, "https://"+ip+":"+port)
+	curl := start(t, nil, "curl", "-sk", "--http1.1", "-K", "-", "https://"+ip+":"+port)
+	node := start(t, nil, "/usr/local/bin/node", "-e", nodeGet, "https://"+ip+":"+port)
+	w := check(t, key, "--watch", "1h", "--json")
+	py.send(t, key)
+	curl.send(t, curlConfig(key))
+	node.send(t, key)
+	r := w.stopJSON(t)
+	for name, c := range map[string]*client{"python": py, "curl": curl, "node": node} {
+		if got := blindReason(r, c.cmd.Process.Pid); got != nil {
+			t.Errorf("%s is blind: %v", name, got)
+		}
+	}
+	if len(r.Sending) != 3 {
+		t.Errorf("%d workloads sending, want 3", len(r.Sending))
+	}
+}
+
+func TestRustlsClientIsBlind(t *testing.T) {
+	key := live(t)
+	ip, port, ca, sent := outbound(t, false)
+	w := check(t, key, "--watch", "1h")
+	cmd := exec.Command("rustls-client", ip, port, ca)
+	cmd.Stdin = strings.NewReader(key)
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if <-sent != "Bearer "+key {
+		t.Fatal("the client did not send the key, so this test proves nothing")
+	}
+	r := w.stop()
+	want(t, r, 12, "BLIND", "rustls-client", "unsupported-tls", "INCONCLUSIVE")
+	if strings.Contains(r.stdout, "SENDING") {
+		t.Error("claims to have read rustls")
+	}
+}
+
+func TestHTTP2OverOpenSSLIsBlind(t *testing.T) {
+	key := live(t)
+	ip, port, _, sent := outbound(t, true)
+	cl := start(t, nil, "curl", "-sk", "--http2", "-K", "-", "https://"+ip+":"+port)
+	w := check(t, key, "--watch", "1h")
+	cl.send(t, curlConfig(key))
+	if <-sent != "Bearer "+key {
+		t.Fatal("the key was not sent")
+	}
+	want(t, w.stop(), 12, "BLIND", "/usr/bin/curl", "http2-over-openssl")
+}
+
+func TestQUICAndPlainTrafficAreBlind(t *testing.T) {
+	key := live(t)
+	ip, port, _, _ := outbound(t, false)
+	w := check(t, key, "--watch", "1h", "--json")
+	script := `
+import socket, sys, time
+if sys.argv[1] == "udp":
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b"x", (sys.argv[2], 443))
+else:
+    s = socket.create_connection((sys.argv[2], int(sys.argv[3]))); s.sendall(b"GET / HTTP/1.1\r\n\r\n")
+time.sleep(0.3)`
+	pids := map[string]int{}
+	for _, how := range []string{"udp", "tcp"} {
+		cmd := exec.Command("python3", "-c", script, how, ip, port)
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+		pids[how] = cmd.Process.Pid
+	}
+	r := w.stopJSON(t)
+	for how, reason := range map[string]string{"udp": "quic", "tcp": "unsupported-tls"} {
+		if got := blindReason(r, pids[how]); len(got) != 1 || got[0] != reason {
+			t.Errorf("%s: blind for %v, want %s", how, got, reason)
+		}
+	}
+}
+
+func TestConnectionFromBeforeTheWatchIsBlindUntilRead(t *testing.T) {
+	key := live(t)
+	ip, port, _, _ := outbound(t, false)
+	script := pythonSocket + `
+if sys.argv[2] == "use":
+    s.sendall(b"GET / HTTP/1.1\r\nHost: h\r\nX: " + key + b"\r\n\r\n"); s.recv(100)
+time.sleep(0.2)`
+	script = strings.Replace(script, "key = sys.stdin.readline().strip().encode()\n", "", 1)
+	script = strings.Replace(script, "if sys.argv[2]", "print('up', flush=True); key = sys.stdin.readline().strip().encode()\nif sys.argv[2]", 1)
+	clients := map[string]*client{}
+	for _, how := range []string{"use", "idle"} {
+		c := exec.Command("python3", "-c", script, "https://"+ip+":"+port, how)
+		out, _ := c.StdoutPipe()
+		in, _ := c.StdinPipe()
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Process.Kill() })
+		out.Read(make([]byte, 8)) // connected
+		clients[how] = &client{cmd: c, stdin: in, out: &bytes.Buffer{}}
+	}
+	w := check(t, key, "--watch", "1h", "--json")
+	for _, c := range clients {
+		c.send(t, key)
+	}
+	r := w.stopJSON(t)
+	if got := blindReason(r, clients["use"].cmd.Process.Pid); got != nil {
+		t.Errorf("a connection that was read is blind: %v", got)
+	}
+	if got := blindReason(r, clients["idle"].cmd.Process.Pid); len(got) != 1 || got[0] != "existing-connection" {
+		t.Errorf("idle connection: blind for %v, want existing-connection", got)
+	}
+}
+
+func TestOverflowIsBlind(t *testing.T) {
+	key, url := live(t), server(t)
+	cl := start(t, nil, "python3", "-c", pythonSocket+`
+s.sendall(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 16000000\r\n\r\n")
+for _ in range(1000): s.sendall(b"x" * 16000)`, url)
+	w := check(t, key, "--watch", "1h")
+	w.cmd.Process.Signal(syscall.SIGSTOP) // nothing empties the ring buffer now
+	cl.send(t, key)
+	w.cmd.Process.Signal(syscall.SIGCONT)
+	want(t, w.stop(), 12, "BLIND", "dropped", "INCONCLUSIVE")
+}
+
+func TestKilledWatchResumesWithAGap(t *testing.T) {
+	key := live(t)
+	w := check(t, key, "--watch", "1h")
+	w.cmd.Process.Kill()
+	w.wait()
+	w = check(t, key, "--watch", "1h")
+	want(t, w.stop(), 12, "resuming", "not watching for", "INCONCLUSIVE")
+	// Ctrl-C ends the watch for good, so the next one starts fresh.
+	r := check(t, key, "--watch", "1s").wait()
+	if strings.Contains(r.stdout+r.stderr, "resuming") || strings.Contains(r.stdout, "not watching for") {
+		t.Error("resumed a finished watch")
+	}
+}
+
+func TestTerminatedWatchKeepsWhatItSaw(t *testing.T) {
+	key, url := live(t), server(t)
+	cl := start(t, nil, "python3", "-c", pythonGet, url)
+	w := check(t, key, "--watch", "1h")
+	cl.send(t, key)
+	w.cmd.Process.Signal(syscall.SIGTERM) // as systemd does at shutdown
+	want(t, w.wait(), 10, "SENDING")
+	want(t, check(t, key, "--watch", "1h").stop(), 10, "SENDING", "x1\n", "not watching for")
+}
+
+func TestAcceptedProgramIsListedAndNoLongerBlind(t *testing.T) {
+	key := live(t)
+	ip, port, ca, _ := outbound(t, false)
+	w := check(t, key, "--watch", "1h", "--accept-blind", "/usr/local/bin/rustls-client uid 0", "--json")
+	cmd := exec.Command("rustls-client", ip, port, ca)
+	cmd.Stdin = strings.NewReader(key)
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	r := w.stopJSON(t)
+	// Other tests run the same client, so look for this process.
+	accepted := blindReason(report.Report{Blind: r.Accepted}, cmd.Process.Pid)
+	if len(accepted) != 1 || blindReason(r, cmd.Process.Pid) != nil {
+		t.Errorf("accepted %+v, blind %+v", r.Accepted, r.Blind)
 	}
 }

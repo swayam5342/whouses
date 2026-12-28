@@ -100,6 +100,9 @@ var (
 	hostName    = regexp.MustCompile(`^[A-Za-z0-9._:\[\]-]{1,255}$`)
 )
 
+// IsRequest reports whether an HTTP/1 request starts at data[0].
+func IsRequest(data []byte) bool { return requestLine.Match(data) }
+
 // requestHost returns the Host header of a request that starts at data[0]. It
 // ignores text that only looks like a header, so nothing else captured is printed.
 func (m *Matcher) requestHost(data []byte) string {

@@ -14,7 +14,6 @@ import (
 
 	"github.com/swayam5342/whouses/internal/needle"
 	"github.com/swayam5342/whouses/internal/procscan"
-	"github.com/swayam5342/whouses/internal/watch"
 	"github.com/swayam5342/whouses/procinfo"
 )
 
@@ -24,7 +23,11 @@ const (
 	NotSafe      Verdict = "NOT SAFE TO REVOKE"
 	StillHeld    Verdict = "STILL HELD"
 	Inconclusive Verdict = "INCONCLUSIVE"
+	NoUseSeen    Verdict = "NO USE SEEN"
 )
+
+// MaxListed is how many processes of a workload are listed. Total counts them all.
+const MaxListed = 100
 
 type Report struct {
 	Host        string      `json:"host"`
@@ -33,20 +36,36 @@ type Report struct {
 	Label       string      `json:"label,omitempty"`
 	Kind        needle.Kind `json:"kind,omitempty"`
 	Watched     int64       `json:"watched_seconds"`
+	Downtime    int64       `json:"downtime_seconds"`
 	Status      string      `json:"sending_status"`
 	Verdict     Verdict     `json:"verdict"`
 	Sending     []Sender    `json:"sending"`
 	Holding     []Group     `json:"holding"`
 	Files       []string    `json:"files"`
 	Blind       []Group     `json:"blind"`
+	Accepted    []Group     `json:"accepted"`
 	Gaps        []string    `json:"gaps"`
+	Notes       []string    `json:"notes"`
 }
 
-// Sender is one workload that sent the key. Writes counts write
-// attempts that contained it, so a retried write counts again. The hosts come from the client, so they are only claimed.
+// Watch is what a watch saw. It is saved between runs, and never holds the key.
+type Watch struct {
+	Began    time.Time     `json:"began"`
+	Saved    time.Time     `json:"saved"`
+	Watched  time.Duration `json:"watched_ns"`
+	Downtime time.Duration `json:"downtime_ns"` // time between runs, when nothing was watching
+	Sending  []Sender      `json:"sending"`
+	Blind    []Group       `json:"blind"`
+	Gaps     []string      `json:"gaps"`
+}
+
+// Sender is one workload that sent the key. Writes counts write attempts
+// that contained it, so a retried write counts again. The hosts come from the
+// client, so they are only claimed.
 type Sender struct {
 	Workload  procinfo.Workload `json:"workload"`
 	Processes []Process         `json:"processes"`
+	Total     int               `json:"process_count"`
 	Writes    uint64            `json:"writes"`
 	First     time.Time         `json:"first"`
 	Last      time.Time         `json:"last"`
@@ -58,6 +77,7 @@ type Group struct {
 	Workload  procinfo.Workload `json:"workload"`
 	Reason    string            `json:"reason,omitempty"`
 	Processes []Process         `json:"processes"`
+	Total     int               `json:"process_count"`
 }
 
 type Process struct {
@@ -72,16 +92,16 @@ func FromScan(scan procscan.Result, files []string, kind needle.Kind) Report {
 	r := Report{
 		Kind: kind, Status: "not watched", Verdict: Inconclusive, Sending: []Sender{},
 		// Empty rather than nil, so that JSON has [] and not null.
-		Holding: []Group{}, Blind: []Group{}, Files: append([]string{}, files...), Gaps: append([]string{}, scan.Gaps...),
+		Holding: []Group{}, Blind: []Group{}, Accepted: []Group{}, Files: append([]string{}, files...), Notes: []string{}, Gaps: append([]string{}, scan.Gaps...),
 	}
 	if kind == needle.Signing {
 		r.Status = "not observable"
 	}
 	for _, h := range scan.Holders {
-		r.Holding = add(r.Holding, h.Process, "", h.Where)
+		r.Holding = AddProcess(r.Holding, h.Process, "", h.Where)
 	}
 	for _, b := range scan.Blind {
-		r.Blind = add(r.Blind, b.Process, b.Reason, nil)
+		r.Blind = AddProcess(r.Blind, b.Process, b.Reason, nil)
 	}
 	if len(r.Holding) > 0 {
 		r.Verdict = StillHeld
@@ -89,47 +109,62 @@ func FromScan(scan procscan.Result, files []string, kind needle.Kind) Report {
 	return r
 }
 
-func add(groups []Group, p procinfo.Process, reason string, where []string) []Group {
+// AddProcess puts p in the group with its workload and reason.
+func AddProcess(groups []Group, p procinfo.Process, reason string, where []string) []Group {
 	i := slices.IndexFunc(groups, func(g Group) bool { return g.Workload == p.Workload && g.Reason == reason })
 	if i < 0 {
 		i = len(groups)
 		groups = append(groups, Group{Workload: p.Workload, Reason: reason})
 	}
-	groups[i].Processes = append(groups[i].Processes, Process{p.PID, p.Start, where})
+	g := &groups[i]
+	g.Processes, g.Total = AppendProcess(g.Processes, Process{p.PID, p.Start, where}), g.Total+1
 	return groups
 }
 
-// AddWatch adds what was sent while watching. Finding nothing stays inconclusive.
-func (r *Report) AddWatch(watched time.Duration, senders []watch.Sender, gaps []string) {
-	r.Watched, r.Status = int64(watched.Seconds()), "watched"
-	// shortcut: programs no probe can read are not listed one by one, so every watch
-	// has this gap; milestone 3 replaces it with a BLIND line for each.
-	r.Gaps = append(append(r.Gaps, gaps...), "no-coverage")
-	for _, s := range senders {
-		i := slices.IndexFunc(r.Sending, func(x Sender) bool { return x.Workload == s.Process.Workload })
-		if i < 0 {
-			i = len(r.Sending)
-			r.Sending = append(r.Sending, Sender{Workload: s.Process.Workload, First: s.First, Last: s.Last, Hosts: map[string]uint64{}})
-		}
-		g := &r.Sending[i]
-		g.Processes = append(g.Processes, Process{PID: s.Process.PID, Start: s.Process.Start})
-		g.Writes += s.Count
-		if s.First.Before(g.First) {
-			g.First = s.First
-		}
-		if s.Last.After(g.Last) {
-			g.Last = s.Last
-		}
-		for host, n := range s.Destinations {
-			if host == "" {
-				host = "unknown"
-			}
-			g.Hosts[host] += n
+// AppendProcess lists p unless the list is full.
+func AppendProcess(list []Process, p Process) []Process {
+	if len(list) < MaxListed {
+		list = append(list, p)
+	}
+	return list
+}
+
+// AddWatch adds what a watch saw and decides the verdict again. The operator
+// vouches for the blind workloads named in accept.
+func (r *Report) AddWatch(w Watch, accept []string) {
+	r.Watched, r.Downtime, r.Status = int64(w.Watched.Seconds()), int64((w.Downtime+time.Second-1)/time.Second), "watched"
+	r.Sending = append(r.Sending, w.Sending...)
+	r.Gaps = append(r.Gaps, w.Gaps...)
+	if w.Downtime > 0 {
+		r.Gaps = append(r.Gaps, "watch-gap")
+	}
+	r.Notes = append(r.Notes, "Loopback and Unix socket connections are not checked for traffic that no probe can read.")
+
+	blind := append(r.Blind, w.Blind...)
+	r.Blind = []Group{}
+	for _, g := range blind {
+		if slices.ContainsFunc(accept, func(unit string) bool { return names(unit, g.Workload) }) {
+			r.Accepted = append(r.Accepted, g)
+		} else {
+			r.Blind = append(r.Blind, g)
 		}
 	}
-	if len(r.Sending) > 0 {
+
+	switch {
+	case len(r.Sending) > 0:
 		r.Verdict = NotSafe
+	case len(r.Holding) > 0:
+		r.Verdict = StillHeld
+	case r.Kind == needle.Signing || len(r.Blind)+len(r.Gaps)+len(r.Files) > 0:
+		r.Verdict = Inconclusive
+	default:
+		r.Verdict = NoUseSeen
 	}
+}
+
+// names reports whether unit means w: its full name, or a container ID as short as Docker prints it.
+func names(unit string, w procinfo.Workload) bool {
+	return unit == w.Name || w.Kind == "container" && len(unit) >= 12 && strings.HasPrefix(w.Name, unit)
 }
 
 func (r Report) ExitCode() int {
@@ -138,6 +173,8 @@ func (r Report) ExitCode() int {
 		return 10
 	case StillHeld:
 		return 11
+	case NoUseSeen:
+		return 0
 	}
 	return 12
 }
@@ -151,11 +188,23 @@ func (r Report) JSON(w io.Writer) error {
 var gapText = map[string]string{
 	"hidden-processes": "pid 1 is not visible, so /proc is probably hiding other users' processes (hidepid)",
 	"pid-namespace":    "not in the host PID namespace, so processes outside this namespace (container or WSL distribution) are missing",
-	"lost-writes":      "some TLS writes could not be captured",
-	"truncated-writes": "some TLS writes were longer than 16 KiB and only their start was searched",
+	"lost-writes":      "some traffic was not captured, and the process could not be recorded",
 	"attach-failed":    "some programs that use OpenSSL could not be hooked",
 	"ended-early":      "the watch was stopped before its full length",
-	"no-coverage":      "only HTTP/1.1 over OpenSSL is watched; programs that send any other way are not listed",
+}
+
+var reasonText = map[string]string{
+	"permission-denied":   "environment or arguments not readable",
+	"read-failed":         "some memory could not be read",
+	"unsupported-tls":     "outbound connections through another TLS library, or without TLS",
+	"http2-over-openssl":  "HTTP/2, which can't be read yet",
+	"unknown-protocol":    "OpenSSL, but not HTTP/1.1",
+	"no-writes-seen":      "an OpenSSL session whose writes were not seen",
+	"hooked-late":         "sent before its OpenSSL was hooked",
+	"existing-connection": "a connection from before the watch that was never read",
+	"quic":                "HTTP/3 over UDP",
+	"truncated":           "a write longer than 16 KiB, searched only at its start",
+	"dropped":             "traffic came faster than it could be read",
 }
 
 func (r Report) Text(w io.Writer) error {
@@ -176,7 +225,7 @@ func (r Report) Text(w io.Writer) error {
 	for _, s := range r.Sending {
 		hosts := slices.Sorted(maps.Keys(s.Hosts))
 		fmt.Fprintf(tw, "SENDING\t%s\t%s\tto %s (claimed)  last %s ago  x%d\n",
-			name(s.Workload), pids(s.Processes), strings.Join(hosts, ", "), ago(r.Time.Sub(s.Last)), s.Writes)
+			name(s.Workload), pids(s.Processes, s.Total), strings.Join(hosts, ", "), ago(r.Time.Sub(s.Last)), s.Writes)
 	}
 	for _, g := range r.Holding {
 		var where []string
@@ -188,17 +237,27 @@ func (r Report) Text(w io.Writer) error {
 			}
 		}
 		inArguments = inArguments || slices.Contains(where, "cmdline")
-		fmt.Fprintf(tw, "HOLDING\t%s\t%s\t%s\n", name(g.Workload), pids(g.Processes), strings.Join(where, ", "))
+		fmt.Fprintf(tw, "HOLDING\t%s\t%s\t%s\n", name(g.Workload), pids(g.Processes, g.Total), strings.Join(where, ", "))
 	}
 	for _, f := range r.Files {
 		fmt.Fprintf(tw, "FILE\t%s\t\tno proof that a process loaded it\n", clean(f))
 	}
 	for _, g := range r.Blind {
-		fmt.Fprintf(tw, "BLIND\t%s\t%s\t%s\n", name(g.Workload), pids(g.Processes), g.Reason)
+		fmt.Fprintf(tw, "BLIND\t%s\t%s\t%s: %s\n", name(g.Workload), pids(g.Processes, g.Total), clean(g.Reason), reasonText[g.Reason])
+	}
+	for _, g := range r.Accepted {
+		fmt.Fprintf(tw, "ACCEPTED\t%s\t%s\tvouched for with --accept-blind, was blind: %s\n", name(g.Workload), pids(g.Processes, g.Total), clean(g.Reason))
 	}
 	tw.Flush()
 	for _, g := range r.Gaps {
-		fmt.Fprintf(&b, "GAP      %s\n", gapText[g])
+		what := gapText[g]
+		if g == "watch-gap" {
+			what = "the tool was not watching for " + duration(time.Duration(r.Downtime)*time.Second) + " between runs"
+		}
+		fmt.Fprintf(&b, "GAP       %s\n", what)
+	}
+	for _, n := range r.Notes {
+		fmt.Fprintf(&b, "\n%s\n", n)
 	}
 	if inArguments {
 		b.WriteString("\nWARNING: a key in cmdline may be readable by every local user.\n")
@@ -206,9 +265,11 @@ func (r Report) Text(w io.Writer) error {
 
 	why := "nothing found, but a scan does not watch traffic"
 	if r.Status == "watched" {
-		why = "nothing found, but which programs could be watched is not measured yet"
+		why = "nothing found, but not everything could be checked"
 	}
 	switch n := len(r.Holding); {
+	case r.Verdict == NoUseSeen:
+		why = "on " + clean(r.Host) + ", watched " + duration(time.Duration(r.Watched)*time.Second) + "; this does not prove the key is unused"
 	case len(r.Sending) == 1:
 		why = "1 workload is sending this key"
 	case len(r.Sending) > 1:
@@ -232,9 +293,9 @@ func name(w procinfo.Workload) string {
 	return clean(w.Name)
 }
 
-func pids(p []Process) string {
+func pids(p []Process, total int) string {
 	s := fmt.Sprintf("pid %d", p[0].PID)
-	if n := len(p) - 1; n > 0 {
+	if n := total - 1; n > 0 {
 		s += fmt.Sprintf(" (+%d more)", n)
 	}
 	return s

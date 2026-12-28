@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path"
 	"regexp"
@@ -30,9 +31,19 @@ const (
 	rescanEvery = 10 * time.Second
 	tickEvery   = time.Second
 	headerSize  = 56
-	kindExec    = 1
+	connectSize = headerSize + 24
+	problemSize = 16
 	nsPerTick   = 10_000_000 // /proc counts in 1/100 s on amd64 and arm64
 )
+
+const (
+	kindWrite = iota
+	kindExec
+	kindClient
+	kindConnect
+)
+
+var problemNames = []string{"dropped", "read-failed", "quic"}
 
 // A new process maps its libraries shortly after exec, so look more than once.
 var retryAfter = []time.Duration{100 * time.Millisecond, time.Second}
@@ -41,7 +52,7 @@ var retryAfter = []time.Duration{100 * time.Millisecond, time.Second}
 type Probe struct {
 	objs    probeObjects
 	reader  *ringbuf.Reader
-	exec    link.Link
+	kernel  []link.Link
 	handler Handler
 	failed  chan error
 	quit    chan struct{}
@@ -52,9 +63,10 @@ type Probe struct {
 	discovery, reading sync.WaitGroup
 
 	// Used by one goroutine at a time.
-	seen  map[fileID]bool
-	links []link.Link
-	lost  uint64
+	seen     map[fileID]bool
+	links    []link.Link
+	lost     uint64
+	reported map[[problemSize]byte]bool
 }
 
 // fileID includes times and size, because container storage reuses device and inode numbers.
@@ -72,7 +84,7 @@ func Start(h Handler) (*Probe, error) {
 	}
 	p := &Probe{
 		handler: h, failed: make(chan error, 1), quit: make(chan struct{}),
-		execs: make(chan int, 4096), seen: map[fileID]bool{},
+		execs: make(chan int, 4096), seen: map[fileID]bool{}, reported: map[[problemSize]byte]bool{},
 	}
 	if err := p.load(); err != nil {
 		p.close()
@@ -80,6 +92,11 @@ func Start(h Handler) (*Probe, error) {
 	}
 	p.reading.Go(p.read)
 	if err := p.inspectAll(); err != nil {
+		p.Stop()
+		return nil, err
+	}
+	// Last, so that a connection is not reported while its process still lacks hooks.
+	if err := p.followConnections(); err != nil {
 		p.Stop()
 		return nil, err
 	}
@@ -105,9 +122,29 @@ func (p *Probe) load() error {
 	if p.reader, err = ringbuf.NewReader(p.objs.Events); err != nil {
 		return err
 	}
-	p.exec, err = link.AttachRawTracepoint(link.RawTracepointOptions{Name: "sched_process_exec", Program: p.objs.ProcessExec})
+	exec, err := link.AttachRawTracepoint(link.RawTracepointOptions{Name: "sched_process_exec", Program: p.objs.ProcessExec})
 	if err != nil {
 		return fmt.Errorf("watch for new processes: %w", err)
+	}
+	p.kernel = append(p.kernel, exec)
+	return nil
+}
+
+func (p *Probe) followConnections() error {
+	tcp, err := link.AttachRawTracepoint(link.RawTracepointOptions{Name: "inet_sock_set_state", Program: p.objs.SocketState})
+	if err != nil {
+		return fmt.Errorf("watch outbound connections: %w", err)
+	}
+	p.kernel = append(p.kernel, tcp)
+	for symbol, prog := range map[string]*ebpf.Program{"udp_sendmsg": p.objs.Udp4Send, "udpv6_sendmsg": p.objs.Udp6Send} {
+		udp, err := link.Kprobe(symbol, prog, nil)
+		if symbol == "udpv6_sendmsg" && errors.Is(err, fs.ErrNotExist) {
+			continue // a kernel without IPv6
+		}
+		if err != nil {
+			return fmt.Errorf("watch for QUIC: %w", err)
+		}
+		p.kernel = append(p.kernel, udp)
 	}
 	return nil
 }
@@ -123,16 +160,18 @@ func (p *Probe) Missed() int { return int(p.missed.Load()) }
 func (p *Probe) Stop() {
 	close(p.quit)
 	p.discovery.Wait()
-	for _, l := range p.links {
+	for _, l := range append(p.links, p.kernel...) {
 		l.Close()
 	}
-	p.exec.Close()
 	p.reader.Flush()
 	p.reading.Wait()
 	p.close()
 }
 
 func (p *Probe) close() {
+	for _, l := range p.kernel {
+		l.Close() // closing twice is harmless
+	}
 	if p.reader != nil {
 		p.reader.Close()
 	}
@@ -167,29 +206,44 @@ func (p *Probe) read() {
 }
 
 func (p *Probe) dispatch(b []byte, now time.Time) {
-	u32, u64 := binary.NativeEndian.Uint32, binary.NativeEndian.Uint64
+	u16, u32, u64 := binary.NativeEndian.Uint16, binary.NativeEndian.Uint32, binary.NativeEndian.Uint64
 	if len(b) < headerSize {
 		return
 	}
-	pid := u32(b[4:])
-	if u32(b) == kindExec {
-		if pid != 0 {
-			p.enqueue(int(pid))
+	from := origin(u64(b), u32(b[8:]), b[16:32])
+	conn := u64(b[32:])
+	switch u32(b[40:]) {
+	case kindWrite:
+		if n := int(u32(b[48:])); n <= len(b)-headerSize {
+			p.handler.Handle(&Event{
+				Origin: from, Time: now, Conn: conn,
+				Offset: u32(b[44:]), Truncated: u32(b[52:]) != 0, Data: b[headerSize : headerSize+n],
+			})
+		}
+	case kindExec:
+		if pid := int(from.PID); pid != 0 {
+			p.enqueue(pid)
 			for _, d := range retryAfter {
-				time.AfterFunc(d, func() { p.enqueue(int(pid)) })
+				time.AfterFunc(d, func() { p.enqueue(pid) })
 			}
 		}
-		return
+	case kindClient:
+		p.handler.Client(from, conn)
+	case kindConnect:
+		if len(b) >= connectSize {
+			// By now it has loaded its TLS library, and has not finished the handshake.
+			if from.PID != 0 {
+				p.enqueue(int(from.PID))
+			}
+			ip := netip.AddrFrom16([16]byte(b[56:72])).Unmap()
+			p.handler.Connect(from, u16(b[74:]), netip.AddrPortFrom(ip, u16(b[72:])))
+		}
 	}
-	n := int(u32(b[28:]))
-	if n > len(b)-headerSize {
-		return
-	}
-	comm, _, _ := bytes.Cut(b[36:52], []byte{0})
-	p.handler.Handle(&Event{
-		Time: now, PID: pid, Start: u64(b[8:]) / nsPerTick, Comm: string(comm), Conn: u64(b[16:]),
-		Offset: u32(b[24:]), Truncated: u32(b[32:]) != 0, Data: b[headerSize : headerSize+n],
-	})
+}
+
+func origin(start uint64, pid uint32, comm []byte) Origin {
+	name, _, _ := bytes.Cut(comm, []byte{0})
+	return Origin{PID: pid, Start: start / nsPerTick, Comm: string(name)}
 }
 
 // enqueue drops the PID when discovery is behind; the next rescan covers it.
@@ -212,8 +266,26 @@ func (p *Probe) tick(now time.Time) {
 	if total < p.lost {
 		total = p.lost
 	}
+	p.reportProblems()
 	p.handler.Tick(now, total-p.lost)
 	p.lost = total
+}
+
+func (p *Probe) reportProblems() {
+	var key [problemSize]byte
+	var comm [16]byte
+	entries := p.objs.Problems.Iterate()
+	for entries.Next(&key, &comm) {
+		what := binary.NativeEndian.Uint32(key[12:])
+		if p.reported[key] || int(what) >= len(problemNames) {
+			continue
+		}
+		p.reported[key] = true
+		p.handler.Problem(origin(binary.NativeEndian.Uint64(key[:]), binary.NativeEndian.Uint32(key[8:]), comm[:]), problemNames[what])
+	}
+	if err := entries.Err(); err != nil {
+		p.fail(fmt.Errorf("read capture failures: %w", err))
+	}
 }
 
 func (p *Probe) fail(err error) {
@@ -323,6 +395,7 @@ func (p *Probe) hook(name string, isLibssl bool) {
 	if exErr := attach("SSL_write_ex", p.objs.SslWriteEx); !errors.Is(exErr, link.ErrNoSymbol) {
 		err = errors.Join(err, exErr)
 	}
+	err = errors.Join(err, attach("SSL_set_connect_state", p.objs.SslClient), attach("SSL_set_accept_state", p.objs.SslServer))
 	if err != nil {
 		p.missed.Add(1)
 		return

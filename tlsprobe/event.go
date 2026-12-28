@@ -2,24 +2,40 @@
 // is encrypted. It passes buffers to a Handler and keeps nothing.
 package tlsprobe
 
-import "time"
+import (
+	"net/netip"
+	"time"
+)
+
+// Origin is the process behind an event.
+type Origin struct {
+	PID   uint32 // 0 if the process is outside this PID namespace
+	Start uint64 // clock ticks after boot, as in /proc/<pid>/stat
+	Comm  string // process name
+}
 
 // Event is up to 4 KiB of one TLS write.
 type Event struct {
+	Origin
 	Time      time.Time
-	PID       uint32 // 0 if the process is outside this PID namespace
-	Start     uint64 // process start in clock ticks after boot, as in /proc/<pid>/stat
-	Comm      string // process name
 	Conn      uint64 // SSL* address
 	Offset    uint32 // where Data starts within the write
 	Data      []byte // valid only until Handle returns
 	Truncated bool   // the write continues, but the rest was not captured
 }
 
-// Handler receives events. Both methods are called from the same goroutine.
+// Handler receives events. All methods are called from the same goroutine.
+// Writes by sessions known to be a server's are left out.
 type Handler interface {
 	Handle(ev *Event)
-	// Tick is called about once a second, with the number of writes that could
-	// not be captured since the last call.
+	// Client reports a new TLS client session.
+	Client(from Origin, conn uint64)
+	// Connect reports an outbound TCP connection to an address other than loopback.
+	Connect(from Origin, local uint16, remote netip.AddrPort)
+	// Problem reports, once per process, something that was not captured:
+	// "dropped", "read-failed" or "quic".
+	Problem(from Origin, what string)
+	// Tick is called about once a second. Lost counts failures since the last
+	// call that could not be tied to a process.
 	Tick(now time.Time, lost uint64)
 }

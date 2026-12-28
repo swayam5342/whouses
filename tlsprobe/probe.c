@@ -1,11 +1,14 @@
 //go:build ignore
 
-// Entry probes on SSL_write and SSL_write_ex. Plaintext goes only to the ring buffer.
+// Entry probes on OpenSSL, plus the kernel's view of outbound connections, so that
+// traffic no probe can read is noticed. Plaintext goes only to the ring buffer.
 
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 
+typedef __u8 u8;
+typedef __u16 u16;
 typedef __u32 u32;
 typedef __u64 u64;
 
@@ -16,7 +19,14 @@ char LICENSE[] SEC("license") = "GPL";
 #define DUPLICATE_NS 1000000
 #define MAX_PIDNS_DEPTH 8
 
-enum { KIND_WRITE, KIND_EXEC };
+#define AF_INET6 10
+#define TCP_ESTABLISHED 1
+#define TCP_SYN_SENT 2
+#define TCP_CLOSE 7
+#define HTTPS __builtin_bswap16(443)
+
+enum { KIND_WRITE, KIND_EXEC, KIND_CLIENT, KIND_CONNECT };
+enum { PROBLEM_DROPPED, PROBLEM_READ_FAILED, PROBLEM_QUIC };
 
 // User-space registers. Written out so that no architecture's headers are needed.
 #if defined(__TARGET_ARCH_x86)
@@ -56,17 +66,57 @@ struct task_struct {
 	struct pid *thread_pid;
 	u64 start_boottime;
 };
+struct in6_addr {
+	u8 bytes[16];
+};
+struct sock_common {
+	u32 skc_daddr;
+	u16 skc_dport;
+	u16 skc_num;
+	u16 skc_family;
+	struct in6_addr skc_v6_daddr;
+};
+struct sock {
+	struct sock_common __sk_common;
+};
+struct msghdr {
+	void *msg_name;
+};
 #pragma clang attribute pop
 
-struct header {
-	u32 kind;
-	u32 pid; // in the namespace of the program that loaded this; 0 if not visible there
+struct origin {
 	u64 start; // ns after boot
+	u32 pid; // in the namespace of the program that loaded this; 0 if not visible there
+	u32 pad;
+	char comm[16];
+};
+
+struct header {
+	struct origin from;
 	u64 conn;
+	u32 kind;
 	u32 offset;
 	u32 len;
 	u32 truncated;
-	char comm[16];
+};
+
+struct connect_event {
+	struct header h;
+	u8 remote[16]; // IPv4 is mapped into IPv6
+	u16 remote_port;
+	u16 local_port;
+	u32 pad;
+};
+
+struct problem {
+	u64 start;
+	u32 pid;
+	u32 what;
+};
+
+struct session {
+	u64 conn;
+	u32 tgid;
 	u32 pad;
 };
 
@@ -99,17 +149,33 @@ struct {
 	__type(value, struct last_write);
 } last_writes SEC(".maps");
 
+// Processes with something that was not captured. The value is the process name.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct problem);
+	__type(value, char[16]);
+} problems SEC(".maps");
+
+// Sessions that accept connections. What a server answers is not a use of the key.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct session);
+	__type(value, u8);
+} servers SEC(".maps");
+
+// Outbound sockets that are still connecting, with the process that opened them.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, u64);
+	__type(value, struct origin);
+} connecting SEC(".maps");
+
 const volatile u32 pidns_inum;
 
-static __always_inline void count_lost(void)
-{
-	u32 zero = 0;
-	u64 *n = bpf_map_lookup_elem(&lost, &zero);
-	if (n)
-		(*n)++;
-}
-
-static __always_inline void fill(struct header *h, u32 kind)
+static __always_inline void identify(struct origin *o)
 {
 	struct task_struct *task = (void *)bpf_get_current_task();
 	struct task_struct *leader = BPF_CORE_READ(task, group_leader);
@@ -117,21 +183,45 @@ static __always_inline void fill(struct header *h, u32 kind)
 	void *numbers = __builtin_preserve_access_index(&pid->numbers[0]);
 	u32 size = bpf_core_type_size(struct upid);
 
-	h->kind = kind;
-	h->start = BPF_CORE_READ(leader, start_boottime);
-	h->pid = 0;
-	h->conn = 0;
-	h->offset = h->len = h->truncated = h->pad = 0;
-	bpf_get_current_comm(h->comm, sizeof(h->comm));
+	o->start = BPF_CORE_READ(leader, start_boottime);
+	o->pid = o->pad = 0;
+	bpf_get_current_comm(o->comm, sizeof(o->comm));
 
 	u32 level = BPF_CORE_READ(pid, level);
 	for (u32 i = 0; i < MAX_PIDNS_DEPTH && i <= level; i++) {
 		struct upid *u = numbers + i * size;
 		if (BPF_CORE_READ(u, ns, ns.inum) == pidns_inum) {
-			h->pid = BPF_CORE_READ(u, nr);
+			o->pid = BPF_CORE_READ(u, nr);
 			break;
 		}
 	}
+}
+
+static __always_inline void report(struct origin *o, u32 what)
+{
+	struct problem p = {.start = o->start, .pid = o->pid, .what = what};
+	if (bpf_map_lookup_elem(&problems, &p) || !bpf_map_update_elem(&problems, &p, o->comm, BPF_ANY))
+		return;
+	// The table is full, so the failure can't be tied to a process.
+	u32 zero = 0;
+	u64 *n = bpf_map_lookup_elem(&lost, &zero);
+	if (n)
+		(*n)++;
+}
+
+static __always_inline void report_current(u32 what)
+{
+	struct origin o;
+	identify(&o);
+	report(&o, what);
+}
+
+static __always_inline void fill(struct header *h, u32 kind, u64 conn)
+{
+	identify(&h->from);
+	h->conn = conn;
+	h->kind = kind;
+	h->offset = h->len = h->truncated = 0;
 }
 
 // Containers that share an image layer have different files but one inode
@@ -152,9 +242,15 @@ static __always_inline int is_duplicate(struct regs *ctx, u64 conn, u64 buf, u64
 	return 0;
 }
 
+static __always_inline struct session session_of(u64 conn)
+{
+	return (struct session){.conn = conn, .tgid = bpf_get_current_pid_tgid() >> 32};
+}
+
 static __always_inline int capture(struct regs *ctx, u64 conn, u64 buf, u64 len)
 {
-	if (len == 0 || is_duplicate(ctx, conn, buf, len))
+	struct session s = session_of(conn);
+	if (len == 0 || bpf_map_lookup_elem(&servers, &s) || is_duplicate(ctx, conn, buf, len))
 		return 0;
 	for (u32 i = 0; i < MAX_CHUNKS; i++) {
 		u64 offset = i * CHUNK;
@@ -162,24 +258,51 @@ static __always_inline int capture(struct regs *ctx, u64 conn, u64 buf, u64 len)
 			break;
 		struct write_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 		if (!e) {
-			count_lost();
+			report_current(PROBLEM_DROPPED);
 			break;
 		}
-		fill(&e->h, KIND_WRITE);
+		fill(&e->h, KIND_WRITE, conn);
 		u64 n = len - offset;
 		if (n > CHUNK)
 			n = CHUNK;
 		if (bpf_probe_read_user(e->data, n, (void *)(buf + offset))) {
 			bpf_ringbuf_discard(e, 0);
-			count_lost();
+			report_current(PROBLEM_READ_FAILED);
 			break;
 		}
-		e->h.conn = conn;
 		e->h.offset = offset;
 		e->h.len = n;
 		e->h.truncated = i == MAX_CHUNKS - 1 && len > MAX_CHUNKS * CHUNK;
 		bpf_ringbuf_submit(e, 0);
 	}
+	return 0;
+}
+
+// Every OpenSSL client session passes through here, because SSL_connect calls it too.
+SEC("uprobe/SSL_set_connect_state")
+int ssl_client(struct regs *ctx)
+{
+	u64 conn = ARG1(ctx);
+	struct session s = session_of(conn);
+	bpf_map_delete_elem(&servers, &s);
+	if (is_duplicate(ctx, conn, 0, 0))
+		return 0;
+	struct header *h = bpf_ringbuf_reserve(&events, sizeof(*h), 0);
+	if (!h) {
+		report_current(PROBLEM_DROPPED);
+		return 0;
+	}
+	fill(h, KIND_CLIENT, conn);
+	bpf_ringbuf_submit(h, 0);
+	return 0;
+}
+
+SEC("uprobe/SSL_set_accept_state")
+int ssl_server(struct regs *ctx)
+{
+	struct session s = session_of(ARG1(ctx));
+	u8 yes = 1;
+	bpf_map_update_elem(&servers, &s, &yes, BPF_ANY);
 	return 0;
 }
 
@@ -202,7 +325,114 @@ int process_exec(void *ctx)
 	struct header *h = bpf_ringbuf_reserve(&events, sizeof(*h), 0);
 	if (!h)
 		return 0; // the periodic rescan finds the process
-	fill(h, KIND_EXEC);
+	fill(h, KIND_EXEC, 0);
 	bpf_ringbuf_submit(h, 0);
 	return 0;
+}
+
+static __always_inline int is_loopback(const u8 *ip)
+{
+	const u32 *w = (const void *)ip;
+	if (w[0] || w[1])
+		return 0;
+	return w[2] ? w[2] == __builtin_bswap32(0xffff) && ip[12] == 127 : w[3] == __builtin_bswap32(1);
+}
+
+static __always_inline void remote_ip(struct sock *sk, u8 *ip)
+{
+	if (BPF_CORE_READ(sk, __sk_common.skc_family) == AF_INET6) {
+		BPF_CORE_READ_INTO((struct in6_addr *)ip, sk, __sk_common.skc_v6_daddr);
+		return;
+	}
+	u32 *w = (void *)ip;
+	w[0] = w[1] = 0;
+	w[2] = __builtin_bswap32(0xffff);
+	w[3] = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+}
+
+// A connection starts in the process that opens it, but completes in whatever
+// context the reply arrives, so the process is remembered in between.
+SEC("raw_tracepoint/inet_sock_set_state")
+int socket_state(struct bpf_raw_tracepoint_args *ctx)
+{
+	struct sock *sk = (void *)ctx->args[0];
+	u64 key = ctx->args[0];
+	int state = (int)ctx->args[2];
+
+	if (state == TCP_SYN_SENT) {
+		u8 ip[16] __attribute__((aligned(8)));
+		remote_ip(sk, ip);
+		if (is_loopback(ip))
+			return 0;
+		struct origin o;
+		identify(&o);
+		bpf_map_update_elem(&connecting, &key, &o, BPF_ANY);
+		return 0;
+	}
+	if (state != TCP_ESTABLISHED && state != TCP_CLOSE)
+		return 0;
+	struct origin *o = bpf_map_lookup_elem(&connecting, &key);
+	if (!o)
+		return 0;
+	if (state == TCP_ESTABLISHED) {
+		struct connect_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+		if (e) {
+			__builtin_memset(e, 0, sizeof(*e));
+			e->h.from = *o;
+			e->h.kind = KIND_CONNECT;
+			remote_ip(sk, e->remote);
+			e->remote_port = __builtin_bswap16(BPF_CORE_READ(sk, __sk_common.skc_dport));
+			e->local_port = BPF_CORE_READ(sk, __sk_common.skc_num);
+			bpf_ringbuf_submit(e, 0);
+		} else {
+			report(o, PROBLEM_DROPPED);
+		}
+	}
+	bpf_map_delete_elem(&connecting, &key);
+	return 0;
+}
+
+// QUIC is recognised by its port. The address is in the message, unless the socket is connected.
+static __always_inline int udp_send(struct regs *ctx)
+{
+	struct sock *sk = (void *)ARG1(ctx);
+	struct msghdr *msg = (void *)ARG2(ctx);
+	void *name = BPF_CORE_READ(msg, msg_name);
+	u8 ip[16] __attribute__((aligned(8)));
+	u16 port;
+
+	if (!name) {
+		port = BPF_CORE_READ(sk, __sk_common.skc_dport);
+		if (port != HTTPS)
+			return 0;
+		remote_ip(sk, ip);
+	} else {
+		u16 to[14] = {}; // struct sockaddr_in6, or sockaddr_in at its start
+		bpf_probe_read_kernel(to, 8, name);
+		if (to[1] != HTTPS)
+			return 0;
+		if (to[0] == AF_INET6) {
+			bpf_probe_read_kernel(ip, sizeof(ip), name + 8);
+		} else {
+			u32 *w = (void *)ip;
+			w[0] = w[1] = 0;
+			w[2] = __builtin_bswap32(0xffff);
+			bpf_probe_read_kernel(&w[3], 4, name + 4);
+		}
+	}
+	if (!is_loopback(ip))
+		report_current(PROBLEM_QUIC);
+	return 0;
+}
+
+SEC("kprobe/udp_sendmsg")
+int udp4_send(struct regs *ctx)
+{
+	return udp_send(ctx);
+}
+
+SEC("kprobe/udpv6_sendmsg")
+int udp6_send(struct regs *ctx)
+{
+	return udp_send(ctx);
 }

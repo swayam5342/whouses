@@ -19,9 +19,11 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/swayam5342/whouses/internal/coverage"
 	"github.com/swayam5342/whouses/internal/needle"
 	"github.com/swayam5342/whouses/internal/procscan"
 	"github.com/swayam5342/whouses/internal/report"
+	"github.com/swayam5342/whouses/internal/state"
 	"github.com/swayam5342/whouses/internal/watch"
 	"github.com/swayam5342/whouses/tlsprobe"
 )
@@ -35,21 +37,29 @@ const usage = `whouses scan  --key-stdin [options]
 whouses check --key-stdin --watch 7d [options]
 
 scan lists the processes on this host that hold a key you already have. check
-first watches what programs send through OpenSSL, then scans. Ctrl-C ends the
-watch early and still prints the report. Run both as root in the host PID
+first watches what programs send through OpenSSL, then scans, and lists the
+programs it could not read. Ctrl-C ends the watch early and still prints the
+report. After a crash, a reboot or SIGTERM, the same command continues the watch
+and reports the time in between as a gap. Run both as root in the host PID
 namespace. Without --key-stdin they prompt for the key.
 
   --watch TIME     how long to watch, such as 90m, 12h or 7d (check only)
   --key-stdin      read the key from standard input
   --kind KIND      what the key is; an aws key is two lines: key ID, then secret
+  --accept-blind UNIT
+                   vouch for a program that check can't read, by its name in the
+                   report: a systemd unit, a container ID, or a path with its uid
+                   (check only, repeatable)
   --label NAME     a name for the key, to compare reports between hosts
   --files PATH     also search this file (repeatable)
-  --state-dir DIR  where the fingerprint secret is kept (default /var/lib/whouses)
+  --state-dir DIR  where the fingerprint secret and unfinished watches are
+                   kept (default /var/lib/whouses)
   --json           print JSON
 
 There is no --key flag, because other users can see command-line arguments.
 
-Exit codes: 10 NOT SAFE TO REVOKE, 11 STILL HELD, 12 INCONCLUSIVE, 1 the tool failed.
+Exit codes: 10 NOT SAFE TO REVOKE, 11 STILL HELD, 12 INCONCLUSIVE,
+0 NO USE SEEN, 1 the tool failed. NO USE SEEN does not prove a key is unused.
 
 Limits:
   - It sees the environment at exec time, not later changes. A program can also
@@ -58,10 +68,11 @@ Limits:
     finding a key there does not show that a process loaded it.
   - Child processes inherit variables they may never use.
   - scan does not watch traffic, so it can never show that a key is unused.
-  - check sees only HTTP/1.1 over OpenSSL. It misses HTTP/2, other TLS libraries,
-    Go programs, unencrypted traffic, and OpenSSL built into a program without symbols.
-  - check can miss a key sent in the first moments of a program whose copy of
-    OpenSSL no earlier program has used.
+  - check reads only HTTP/1.1 over OpenSSL. Programs that connect any other way
+    are listed as BLIND. That includes Go programs, HTTP/2 and unencrypted traffic.
+  - Loopback and Unix socket connections are not checked for unreadable traffic, and
+    OpenSSL sessions over them can hide other connections of the same program.
+  - Of UDP, only traffic to port 443 is noticed.
   - The xN count is write attempts. A program that retries a write counts again.
   - The host a key was sent to is what the client claimed.
 `
@@ -102,6 +113,7 @@ type options struct {
 	files    []string
 	json     bool
 	watch    time.Duration // 0 for a scan
+	accept   []string
 }
 
 func run(command string, args []string) int {
@@ -120,6 +132,10 @@ func run(command string, args []string) int {
 	var watchFor string
 	if command == "check" {
 		fs.StringVar(&watchFor, "watch", "", "")
+		fs.Func("accept-blind", "", func(unit string) error {
+			opt.accept = append(opt.accept, unit)
+			return nil
+		})
 	}
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Print(usage)
@@ -155,7 +171,8 @@ func run(command string, args []string) int {
 	defer set.Wipe()
 
 	var out bytes.Buffer
-	code, err := buildReport(&out, set, opt)
+	code, finish, err := buildReport(&out, set, opt)
+	defer finish(false)
 	// Paths, unit names and labels come from outside and could contain the key.
 	if err != nil {
 		msg := err.Error()
@@ -173,85 +190,151 @@ func run(command string, args []string) int {
 		fmt.Fprintln(os.Stderr, "whouses: write report:", err)
 		return 1
 	}
+	finish(true)
 	return code
 }
 
-func buildReport(w io.Writer, set *needle.Set, opt options) (int, error) {
+// buildReport writes the report to w. Call finish(true) once the report has
+// reached the user, so that a watch is not forgotten before then.
+func buildReport(w io.Writer, set *needle.Set, opt options) (code int, finish func(printed bool), err error) {
+	finish = func(bool) {}
 	fingerprint, err := set.Fingerprint(opt.stateDir)
 	if err != nil {
-		return 0, err
+		return 0, finish, err
 	}
 	host, err := os.Hostname()
 	if err != nil {
-		return 0, err
+		return 0, finish, err
 	}
-	var sent observation
+	var seen report.Watch
 	if opt.watch > 0 {
-		if sent, err = observe(set, opt.watch); err != nil {
-			return 0, err
+		if seen, finish, err = observe(set, fingerprint, opt); err != nil {
+			return 0, finish, err
 		}
 	}
 	// The scan comes last, so that it shows who holds the key now and not who did days ago.
 	found, err := searchFiles(opt.files, set)
 	if err != nil {
-		return 0, err
+		return 0, finish, err
 	}
 	result, err := procscan.Scan("/proc", os.Getpid(), set)
 	if err != nil {
-		return 0, err
+		return 0, finish, err
 	}
 	r := report.FromScan(result, found, opt.kind)
 	r.Host, r.Time, r.Fingerprint, r.Label = host, time.Now().UTC().Truncate(time.Second), fingerprint, opt.label
 	if opt.watch > 0 {
-		r.AddWatch(sent.watched, sent.senders, sent.gaps)
+		r.AddWatch(seen, opt.accept)
 	}
 	if opt.json {
-		return r.ExitCode(), r.JSON(w)
+		return r.ExitCode(), finish, r.JSON(w)
 	}
-	return r.ExitCode(), r.Text(w)
+	return r.ExitCode(), finish, r.Text(w)
 }
 
-type observation struct {
-	watched time.Duration
-	senders []watch.Sender
-	gaps    []string
-}
+// observe watches until the time is up or a signal arrives, continuing an
+// unfinished watch of the same key.
+func observe(set *needle.Set, fingerprint string, opt options) (report.Watch, func(bool), error) {
+	none := func(bool) {}
+	interrupt, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	// A shutdown or a lost terminal pauses the watch. Ctrl-C ends it.
+	pause, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
 
-// observe watches until the time is up or a signal arrives.
-// shortcut: results are only in memory, so a crash or reboot loses the watch;
-// milestone 3 saves them and records the time away as a gap.
-func observe(set *needle.Set, length time.Duration) (observation, error) {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	watcher := watch.New("/proc", set)
+	file, prior, err := state.Open(opt.stateDir, fingerprint)
+	if err != nil {
+		return report.Watch{}, none, err
+	}
+	closeFile := func(bool) { file.Close() }
+	watcher, err := watch.New("/proc", set)
+	if err != nil {
+		return report.Watch{}, closeFile, err
+	}
 	defer watcher.Wipe()
+	if prior != nil {
+		watcher.Resume(*prior)
+	}
 	probe, err := tlsprobe.Start(watcher)
 	if err != nil {
-		return observation{}, err
+		return report.Watch{}, closeFile, err
 	}
-	begin := time.Now()
-	fmt.Fprintf(os.Stderr, "whouses: watching for %s, %d OpenSSL files hooked; Ctrl-C stops early and prints the report\n", length, probe.Hooked())
+	begin, end := time.Now(), time.Time{} // end is set when the watch is over
+	base := report.Watch{Began: begin}
+	if prior != nil {
+		base = *prior
+		base.Downtime += max(begin.Sub(prior.Saved), time.Second)
+		fmt.Fprintf(os.Stderr, "whouses: resuming the watch begun %s; to start over, delete %s\n", prior.Began.Format(time.RFC3339), file.Path())
+	}
+	record := func() report.Watch {
+		w := watcher.Record()
+		now := time.Now()
+		if !end.IsZero() {
+			now = end
+		}
+		w.Began, w.Downtime, w.Saved, w.Watched = base.Began, base.Downtime, now, base.Watched+now.Sub(begin)
+		return w
+	}
+	save := func() {
+		if err := file.Save(record(), set); err != nil {
+			// The error can name a path, so it goes out only if it is free of the key.
+			msg := err.Error()
+			if set.Match([]byte(msg)) {
+				msg = "the error contains the key"
+			}
+			fmt.Fprintln(os.Stderr, "whouses: a restart will lose this watch, because saving it failed:", msg)
+		}
+	}
+	existing, err := coverage.Existing("/proc", os.Getpid())
+	if err != nil {
+		probe.Stop()
+		return report.Watch{}, closeFile, err
+	}
+	watcher.SetExisting(existing)
+	save()
+	fmt.Fprintf(os.Stderr, "whouses: watching for %s, %d OpenSSL files hooked; Ctrl-C stops early and prints the report\n",
+		max(0, opt.watch-base.Watched).Round(time.Second), probe.Hooked())
 
-	early := false
-	select {
-	case <-time.After(length):
-	case <-ctx.Done():
-		early = true
-	case err = <-probe.Failed():
+	done := time.After(opt.watch - base.Watched - time.Since(begin))
+	saving := time.NewTicker(time.Minute)
+	defer saving.Stop()
+	early, paused := false, false
+	for watching := true; watching; {
+		select {
+		case <-saving.C:
+			save()
+			continue
+		case <-done:
+		case <-interrupt.Done():
+			early = true
+		case <-pause.Done():
+			early, paused = true, true
+		case err = <-probe.Failed():
+		}
+		watching = false
 	}
-	watched := time.Since(begin)
+	end = time.Now()
 	probe.Stop()
 	if err != nil {
-		return observation{}, err
-	}
-	o := observation{watched, watcher.Senders(), watcher.Gaps()}
-	if early {
-		o.gaps = append(o.gaps, "ended-early")
+		save()
+		return report.Watch{}, closeFile, err
 	}
 	if probe.Missed() > 0 {
-		o.gaps = append(o.gaps, "attach-failed")
+		watcher.AddGap("attach-failed")
 	}
-	return o, nil
+	save()
+	seen := record()
+	if early {
+		seen.Gaps = append(seen.Gaps, "ended-early")
+	}
+	return seen, func(printed bool) {
+		if printed && !paused {
+			if err := file.Remove(); err != nil {
+				fmt.Fprintln(os.Stderr, "whouses: the next check will resume this finished watch, because its state could not be deleted:", err)
+			}
+		}
+		file.Close()
+	}, nil
 }
 
 // parseWatch accepts whole days as well as Go durations.

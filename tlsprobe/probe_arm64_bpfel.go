@@ -23,16 +23,46 @@ type probeLastWrite struct {
 	Time   uint64
 }
 
+type probeOrigin struct {
+	_     structs.HostLayout
+	Start uint64
+	Pid   uint32
+	Pad   uint32
+	Comm  [16]int8
+}
+
+type probeProblem struct {
+	_     structs.HostLayout
+	Start uint64
+	Pid   uint32
+	What  uint32
+}
+
+type probeSession struct {
+	_    structs.HostLayout
+	Conn uint64
+	Tgid uint32
+	Pad  uint32
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	probeMapConnecting   = "connecting"
 	probeMapEvents       = "events"
 	probeMapLastWrites   = "last_writes"
 	probeMapLost         = "lost"
+	probeMapProblems     = "problems"
+	probeMapServers      = "servers"
 	probeProgProcessExec = "process_exec"
+	probeProgSocketState = "socket_state"
+	probeProgSslClient   = "ssl_client"
+	probeProgSslServer   = "ssl_server"
 	probeProgSslWrite    = "ssl_write"
 	probeProgSslWriteEx  = "ssl_write_ex"
+	probeProgUdp4Send    = "udp4_send"
+	probeProgUdp6Send    = "udp6_send"
 	probeVarPidnsInum    = "pidns_inum"
 )
 
@@ -79,17 +109,25 @@ type probeSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type probeProgramSpecs struct {
 	ProcessExec *ebpf.ProgramSpec `ebpf:"process_exec"`
+	SocketState *ebpf.ProgramSpec `ebpf:"socket_state"`
+	SslClient   *ebpf.ProgramSpec `ebpf:"ssl_client"`
+	SslServer   *ebpf.ProgramSpec `ebpf:"ssl_server"`
 	SslWrite    *ebpf.ProgramSpec `ebpf:"ssl_write"`
 	SslWriteEx  *ebpf.ProgramSpec `ebpf:"ssl_write_ex"`
+	Udp4Send    *ebpf.ProgramSpec `ebpf:"udp4_send"`
+	Udp6Send    *ebpf.ProgramSpec `ebpf:"udp6_send"`
 }
 
 // probeMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type probeMapSpecs struct {
+	Connecting *ebpf.MapSpec `ebpf:"connecting"`
 	Events     *ebpf.MapSpec `ebpf:"events"`
 	LastWrites *ebpf.MapSpec `ebpf:"last_writes"`
 	Lost       *ebpf.MapSpec `ebpf:"lost"`
+	Problems   *ebpf.MapSpec `ebpf:"problems"`
+	Servers    *ebpf.MapSpec `ebpf:"servers"`
 }
 
 // probeVariableSpecs contains global variables before they are loaded into the kernel.
@@ -119,16 +157,22 @@ func (o *probeObjects) Close() error {
 //
 // It can be passed to loadProbeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type probeMaps struct {
+	Connecting *ebpf.Map `ebpf:"connecting"`
 	Events     *ebpf.Map `ebpf:"events"`
 	LastWrites *ebpf.Map `ebpf:"last_writes"`
 	Lost       *ebpf.Map `ebpf:"lost"`
+	Problems   *ebpf.Map `ebpf:"problems"`
+	Servers    *ebpf.Map `ebpf:"servers"`
 }
 
 func (m *probeMaps) Close() error {
 	return _ProbeClose(
+		m.Connecting,
 		m.Events,
 		m.LastWrites,
 		m.Lost,
+		m.Problems,
+		m.Servers,
 	)
 }
 
@@ -144,15 +188,25 @@ type probeVariables struct {
 // It can be passed to loadProbeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type probePrograms struct {
 	ProcessExec *ebpf.Program `ebpf:"process_exec"`
+	SocketState *ebpf.Program `ebpf:"socket_state"`
+	SslClient   *ebpf.Program `ebpf:"ssl_client"`
+	SslServer   *ebpf.Program `ebpf:"ssl_server"`
 	SslWrite    *ebpf.Program `ebpf:"ssl_write"`
 	SslWriteEx  *ebpf.Program `ebpf:"ssl_write_ex"`
+	Udp4Send    *ebpf.Program `ebpf:"udp4_send"`
+	Udp6Send    *ebpf.Program `ebpf:"udp6_send"`
 }
 
 func (p *probePrograms) Close() error {
 	return _ProbeClose(
 		p.ProcessExec,
+		p.SocketState,
+		p.SslClient,
+		p.SslServer,
 		p.SslWrite,
 		p.SslWriteEx,
+		p.Udp4Send,
+		p.Udp6Send,
 	)
 }
 

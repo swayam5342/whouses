@@ -148,11 +148,11 @@ func record(printed ...[]byte) {
 	}
 }
 
-func state(t *testing.T) string { return filepath.Join(stateRoot, t.Name()) }
+func stateDir(t *testing.T) string { return filepath.Join(stateRoot, t.Name()) }
 
 func runScan(t *testing.T, stdin string, args ...string) result {
 	t.Helper()
-	return cli(t, stdin, nil, append([]string{"scan", "--key-stdin", "--state-dir", state(t)}, args...)...)
+	return cli(t, stdin, nil, append([]string{"scan", "--key-stdin", "--state-dir", stateDir(t)}, args...)...)
 }
 
 // hold starts a process that waits until the test ends.
@@ -279,7 +279,7 @@ func TestProcessOfAnotherUserIsBlind(t *testing.T) {
 	if os.Getuid() == 0 {
 		attr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
 	}
-	r := cli(t, key, attr, "scan", "--key-stdin", "--state-dir", state(t))
+	r := cli(t, key, attr, "scan", "--key-stdin", "--state-dir", stateDir(t))
 	want(t, r, 12, "BLIND", "permission-denied")
 }
 
@@ -288,7 +288,7 @@ func TestStateIsPrivateAndFingerprintStable(t *testing.T) {
 	if a, b := strings.Fields(first.stdout)[1], strings.Fields(second.stdout)[1]; a != b {
 		t.Errorf("fingerprint changed from %s to %s", a, b)
 	}
-	info, err := os.Stat(filepath.Join(state(t), "hmac.key"))
+	info, err := os.Stat(filepath.Join(stateDir(t), "hmac.key"))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("hmac.key: %v, %v; want mode 0600", info, err)
 	}
@@ -305,7 +305,7 @@ func TestBadInputNeverEchoesTheKey(t *testing.T) {
 		"key as label":     runScan(t, key, "--label", key),
 		"key as path":      runScan(t, key, "--files", "/"+key),
 		"huge input":       runScan(t, strings.Repeat(key, 5000)),
-		"no --key-stdin":   cli(t, key, nil, "scan", "--state-dir", state(t)),
+		"no --key-stdin":   cli(t, key, nil, "scan", "--state-dir", stateDir(t)),
 		"unwritable state": cli(t, key, nil, "scan", "--key-stdin", "--state-dir", "/proc/nope"),
 		"no command":       cli(t, "", nil),
 	} {
@@ -324,7 +324,7 @@ func TestFullOutputIsAnError(t *testing.T) {
 		t.Skip(err)
 	}
 	defer full.Close()
-	cmd := exec.Command(os.Args[0], "scan", "--key-stdin", "--state-dir", state(t))
+	cmd := exec.Command(os.Args[0], "scan", "--key-stdin", "--state-dir", stateDir(t))
 	cmd.Env, cmd.Stdin, cmd.Stdout = []string{asCLI + "=1"}, strings.NewReader(key), full
 	cmd.Run()
 	if code := cmd.ProcessState.ExitCode(); code != 1 {
@@ -337,7 +337,7 @@ func TestHelpStatesTheLimits(t *testing.T) {
 }
 
 func TestCoreDumpsAreOffBeforeTheKeyIsRead(t *testing.T) {
-	cmd := exec.Command(os.Args[0], "scan", "--key-stdin", "--state-dir", state(t))
+	cmd := exec.Command(os.Args[0], "scan", "--key-stdin", "--state-dir", stateDir(t))
 	cmd.Env = []string{asCLI + "=1"}
 	stdin, _ := cmd.StdinPipe() // left open, so the CLI waits for the key
 	if err := cmd.Start(); err != nil {
