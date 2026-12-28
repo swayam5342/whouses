@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
@@ -54,6 +55,7 @@ var retryAfter = []time.Duration{100 * time.Millisecond, time.Second}
 // Probe watches every process on the host until Stop.
 type Probe struct {
 	objs    probeObjects
+	multi   bool // hook through uprobe_multi links
 	reader  *ringbuf.Reader
 	kernel  []link.Link
 	handler Handler
@@ -79,18 +81,29 @@ type fileID struct {
 	mtime, ctime syscall.Timespec
 }
 
+// NeedsAdmin reports whether hooking programs takes CAP_SYS_ADMIN. Linux 6.6 added
+// a way that makes do with CAP_BPF and CAP_PERFMON.
+func NeedsAdmin() bool { return features.HaveBPFLinkUprobeMulti() != nil }
+
 // Start hooks the processes that are already running, then follows new ones.
-// It calls h from one goroutine until Stop returns. HTTP/2 header values shorter
-// than minValue are left out, except the ones that identify a request.
-func Start(h Handler, minValue int) (*Probe, error) {
+// It calls h from one goroutine until Stop returns. The kernel passes on an HTTP/2
+// header value only if it contains one of values, which have at least 12 bytes
+// each. The exception is :authority. Of :method it passes on the name alone.
+func Start(h Handler, values [][]byte) (*Probe, error) { return start(h, values, !NeedsAdmin()) }
+
+func start(h Handler, values [][]byte, multi bool) (*Probe, error) {
+	f, err := newFilter(values)
+	if err != nil {
+		return nil, err
+	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise the locked memory limit: %w", err)
 	}
 	p := &Probe{
-		handler: h, failed: make(chan error, 1), quit: make(chan struct{}),
+		multi: multi, handler: h, failed: make(chan error, 1), quit: make(chan struct{}),
 		execs: make(chan int, 4096), seen: map[fileID]bool{}, reported: map[[problemSize]byte]bool{},
 	}
-	if err := p.load(minValue); err != nil {
+	if err := p.load(f); err != nil {
 		p.close()
 		return nil, err
 	}
@@ -108,7 +121,7 @@ func Start(h Handler, minValue int) (*Probe, error) {
 	return p, nil
 }
 
-func (p *Probe) load(minValue int) error {
+func (p *Probe) load(f *filter) error {
 	spec, err := loadProbe()
 	if err != nil {
 		return err
@@ -117,11 +130,19 @@ func (p *Probe) load(minValue int) error {
 	if err != nil {
 		return err
 	}
-	if err := spec.Variables["pidns_inum"].Set(uint32(ns.Sys().(*syscall.Stat_t).Ino)); err != nil {
-		return err
+	for name, value := range map[string]any{
+		"pidns_inum": uint32(ns.Sys().(*syscall.Stat_t).Ino),
+		"sip_key":    f.sipKey, "multiplier": f.multiplier, "leaving": f.leaving,
+		"form_count": f.count, "forms": f.forms, "windows": f.windows,
+	} {
+		if err := spec.Variables[name].Set(value); err != nil {
+			return fmt.Errorf("set %s: %w", name, err)
+		}
 	}
-	if err := spec.Variables["min_value"].Set(uint32(minValue)); err != nil {
-		return err
+	for _, prog := range spec.Programs {
+		if p.multi && strings.HasPrefix(prog.SectionName, "uprobe/") {
+			prog.AttachType = ebpf.AttachTraceUprobeMulti
+		}
 	}
 	if err := spec.LoadAndAssign(&p.objs, nil); err != nil {
 		return fmt.Errorf("load BPF programs (this needs root and Linux 5.15 or later with BTF): %w", err)
@@ -456,7 +477,7 @@ func (p *Probe) hookLibrary(exe *link.Executable, library fileKind, cookie uint6
 		}
 	}
 	for i, h := range hooks {
-		l, err := exe.Uprobe(h.symbol, h.prog, &link.UprobeOptions{Cookie: cookie})
+		err := p.attach(exe, h.symbol, 0, h.prog, cookie)
 		if h.optional && errors.Is(err, link.ErrNoSymbol) {
 			continue
 		}
@@ -467,8 +488,30 @@ func (p *Probe) hookLibrary(exe *link.Executable, library fileKind, cookie uint6
 		if err != nil {
 			return err
 		}
-		p.links = append(p.links, l)
 	}
+	return nil
+}
+
+// attach hooks a function by its symbol, or by its offset in the file.
+func (p *Probe) attach(exe *link.Executable, symbol string, offset uint64, prog *ebpf.Program, cookie uint64) error {
+	var l link.Link
+	var err error
+	if p.multi {
+		opts := &link.UprobeMultiOptions{Cookies: []uint64{cookie}}
+		var symbols []string
+		if symbol != "" {
+			symbols = []string{symbol}
+		} else {
+			opts.Addresses = []uint64{offset}
+		}
+		l, err = exe.UprobeMulti(symbols, prog, opts)
+	} else {
+		l, err = exe.Uprobe(symbol, prog, &link.UprobeOptions{Address: offset, Cookie: cookie})
+	}
+	if err != nil {
+		return err
+	}
+	p.links = append(p.links, l)
 	return nil
 }
 
@@ -483,12 +526,10 @@ func (p *Probe) hookGo(f *os.File, exe *link.Executable, cookie uint64) bool {
 		goClient: p.objs.GoClient, goServer: p.objs.GoServer, goWrite: p.objs.GoWrite, goWriteField: p.objs.GoWriteField,
 	} {
 		for _, offset := range found[name] {
-			l, err := exe.Uprobe("", prog, &link.UprobeOptions{Address: offset, Cookie: cookie})
-			if err != nil {
+			if p.attach(exe, "", offset, prog, cookie) != nil {
 				p.missed.Add(1)
 				return false
 			}
-			p.links = append(p.links, l)
 		}
 	}
 	return true

@@ -30,6 +30,7 @@ import (
 	"github.com/cilium/ebpf"
 
 	"github.com/swayam5342/whouses/internal/report"
+	"github.com/swayam5342/whouses/tlsprobe"
 )
 
 // live marks a test that attaches real probes. Such tests use their own key, so
@@ -937,5 +938,64 @@ func TestRotateRejectsBadOptions(t *testing.T) {
 		if r.code != 1 || r.stdout != "" || !strings.Contains(r.stderr, c.say) || findLeak([]byte(r.stderr)) != "" {
 			t.Errorf("%s: exit %d, %d bytes of stderr; want exit 1 mentioning %q and not the key", name, r.code, len(r.stderr), c.say)
 		}
+	}
+}
+
+// capabilities returns the names' bits of a set in /proc/<pid>/status.
+func capabilities(t *testing.T, pid int, set string) uint64 {
+	t.Helper()
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, _ := strings.Cut(string(b), set+":\t")
+	var mask uint64
+	if _, err := fmt.Sscanf(rest, "%x", &mask); err != nil {
+		t.Fatal(err)
+	}
+	return mask
+}
+
+func TestCheckKeepsOnlyThePrivilegesItNeeds(t *testing.T) {
+	key := live(t)
+	// CAP_DAC_READ_SEARCH, CAP_SYS_PTRACE, CAP_PERFMON, CAP_BPF and CAP_CHECKPOINT_RESTORE
+	need := uint64(1<<2 | 1<<19 | 1<<38 | 1<<39 | 1<<40)
+	if tlsprobe.NeedsAdmin() {
+		need |= 1 << 21
+	}
+	url := server(t)
+	cl := start(t, nil, "python3", "-c", pythonGet, url)
+	w := check(t, key, "--watch", "1h")
+	for _, set := range []string{"CapPrm", "CapEff", "CapBnd"} {
+		if got := capabilities(t, w.cmd.Process.Pid, set); got != need {
+			t.Errorf("%s: %x, want %x", set, got, need)
+		}
+	}
+	cl.send(t, key)
+	want(t, w.stop(), 10, "SENDING")
+	w = check(t, key, "--watch", "1h", "--keep-privileges")
+	if got, own := capabilities(t, w.cmd.Process.Pid, "CapEff"), capabilities(t, os.Getpid(), "CapEff"); got != own {
+		t.Errorf("--keep-privileges: %x, want %x", got, own)
+	}
+	w.stop()
+}
+
+// Without CAP_SYS_PTRACE, reading another process takes at least its capabilities.
+func TestScanWithoutPtraceStillReadsItsEquals(t *testing.T) {
+	key := live(t)
+	limited := []string{"--bounding-set=-sys_ptrace"}
+	holder := exec.Command("setpriv", append(limited, "sleep", "60")...)
+	holder.Env = []string{"K=" + key}
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { holder.Process.Kill(); holder.Wait() })
+	time.Sleep(200 * time.Millisecond) // until setpriv has become sleep
+	scan := exec.Command("setpriv", append(limited, os.Args[0], "scan", "--key-stdin", "--state-dir", stateDir(t))...)
+	scan.Env, scan.Stdin = []string{asCLI + "=1"}, strings.NewReader(key)
+	out, _ := scan.CombinedOutput()
+	record(out, nil)
+	if !strings.Contains(string(out), "environ:K") {
+		t.Errorf("the holder was not found:\n%s", out)
 	}
 }

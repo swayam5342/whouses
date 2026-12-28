@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"github.com/swayam5342/whouses/internal/coverage"
@@ -68,6 +69,12 @@ that) or UNSEEN (holds a key, but sent neither). Its verdict is about the old ke
   --files PATH     also search this file (scan and check, repeatable)
   --state-dir DIR  where the fingerprint secret and unfinished watches are
                    kept (default /var/lib/whouses)
+  --keep-privileges
+                   keep all of root's capabilities. Otherwise only CAP_SYS_PTRACE
+                   and CAP_DAC_READ_SEARCH are kept, and to watch also CAP_BPF,
+                   CAP_PERFMON and CAP_CHECKPOINT_RESTORE, and before Linux 6.6
+                   CAP_SYS_ADMIN. Try it if the report says that some programs could
+                   not be hooked.
   --json           print JSON
 
 There is no --key flag, because other users can see command-line arguments.
@@ -89,6 +96,8 @@ Limits:
   - Loopback and Unix socket connections are not checked for unreadable traffic, and
     TLS sessions over them can hide other connections of the same program.
   - Of UDP, only traffic to port 443 is noticed.
+  - Watching slows down programs that send or serve many small requests. OVERHEAD.md
+    in the source has measurements.
   - The xN count is write attempts. A program that retries a write counts again.
   - The host a key was sent to is what the client claimed.
 `
@@ -140,6 +149,7 @@ func run(command string, args []string) int {
 	kind := fs.String("kind", "", "")
 	fs.StringVar(&opt.stateDir, "state-dir", "/var/lib/whouses", "")
 	fs.BoolVar(&opt.json, "json", false, "")
+	keepPrivileges := fs.Bool("keep-privileges", false, "")
 	var keyStdin bool
 	var watchFor, settle, oldFile, newFile string
 	if command == "rotate" {
@@ -183,6 +193,19 @@ func run(command string, args []string) int {
 		}
 		if opt.settle, ok = parseTime(settle); command == "rotate" && !ok {
 			return fail("--settle needs a time of at least 1s, such as 30m or 2h")
+		}
+	}
+
+	if !*keepPrivileges {
+		need := watchPrivileges
+		if command == "scan" {
+			need = scanPrivileges
+		} else if tlsprobe.NeedsAdmin() {
+			need = append(slices.Clone(need), unix.CAP_SYS_ADMIN)
+		}
+		// Before the key is read, because this starts the program again.
+		if err := dropPrivileges(need); err != nil {
+			return fail(err)
 		}
 	}
 
@@ -340,7 +363,11 @@ func observe(sets needles, name string, opt options) ([]report.Watch, func(bool)
 		}
 		watchers = append(watchers, w)
 	}
-	probe, err := tlsprobe.Start(watchers, needle.MinLen)
+	var forms [][]byte
+	for _, set := range sets {
+		forms = append(forms, set.Forms()...)
+	}
+	probe, err := tlsprobe.Start(watchers, forms)
 	if err != nil {
 		return nil, closeFile, err
 	}

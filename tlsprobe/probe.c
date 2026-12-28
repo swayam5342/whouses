@@ -18,6 +18,11 @@ char LICENSE[] SEC("license") = "GPL";
 #define MAX_CHUNKS 9 // Go copies bodies in 32 KiB writes
 #define SMALL 512
 #define MAX_HEADERS 64
+#define WINDOW 12
+#define BLOCK 64
+#define MAX_SEARCHED (MAX_CHUNKS * CHUNK)
+#define MAX_FORMS 16
+#define MAX_HASHED 256
 #define DUPLICATE_NS 1000000
 #define MAX_PIDNS_DEPTH 8
 
@@ -199,7 +204,19 @@ struct {
 } connecting SEC(".maps");
 
 const volatile u32 pidns_inum;
-const volatile u32 min_value; // shorter header values are not captured
+
+// Hashes of what to look for in header values; see filter.go. Never the values.
+struct form {
+	u64 hash;
+	u32 len;
+	u32 pad;
+};
+const volatile u64 sip_key[2];
+const volatile u64 multiplier;
+const volatile u64 leaving;
+const volatile u32 form_count;
+const volatile struct form forms[MAX_FORMS];
+const volatile u64 windows[1024];
 
 static __always_inline void identify(struct origin *o)
 {
@@ -377,18 +394,121 @@ int go_write(struct regs *ctx)
 	((u64)(a) | (u64)(b) << 8 | (u64)(c) << 16 | (u64)(d) << 24 | \
 	 (u64)(e) << 32 | (u64)(f) << 40 | (u64)(g) << 48 | (u64)(h) << 56)
 
+#define ROTATE(x, n) ((x) << (n) | (x) >> (64 - (n)))
+#define SIP_ROUND \
+	do { \
+		v0 += v1; v1 = ROTATE(v1, 13) ^ v0; v0 = ROTATE(v0, 32); \
+		v2 += v3; v3 = ROTATE(v3, 16) ^ v2; \
+		v0 += v3; v3 = ROTATE(v3, 21) ^ v0; \
+		v2 += v1; v1 = ROTATE(v1, 17) ^ v2; v2 = ROTATE(v2, 32); \
+	} while (0)
+
+// The functions below are not static, so that the verifier checks each once.
+// They read into the stack because, unlike a map, nobody can dump it.
+
+// siphash returns the SipHash-2-4 of user memory, or 0 if it can't be read.
+__attribute__((noinline)) u64 siphash(u64 from, u32 len)
+{
+	u64 v0 = sip_key[0] ^ 0x736f6d6570736575, v1 = sip_key[1] ^ 0x646f72616e646f6d;
+	u64 v2 = sip_key[0] ^ 0x6c7967656e657261, v3 = sip_key[1] ^ 0x7465646279746573;
+	if (len > MAX_HASHED)
+		return 0;
+	for (u32 at = 0; at <= MAX_HASHED && at <= len; at += 8) {
+		u64 m = 0, n = len - at;
+		if (n >= 8) {
+			if (bpf_probe_read_user(&m, 8, (void *)(from + at)))
+				return 0;
+		} else {
+			asm volatile("" : "+r"(n));
+			if (bpf_probe_read_user(&m, n & 7, (void *)(from + at)))
+				return 0;
+			m |= (u64)len << 56;
+		}
+		v3 ^= m;
+		SIP_ROUND;
+		SIP_ROUND;
+		v0 ^= m;
+	}
+	v2 ^= 0xff;
+	SIP_ROUND;
+	SIP_ROUND;
+	SIP_ROUND;
+	SIP_ROUND;
+	return v0 ^ v1 ^ v2 ^ v3;
+}
+
+// ends_form tells whether the first len bytes of a value end with a form of the key.
+__attribute__((noinline)) int ends_form(u64 value, u64 len)
+{
+	for (u32 i = 0; i < MAX_FORMS && i < form_count; i++) {
+		u32 n = forms[i].len;
+		if (len < n)
+			continue;
+		u64 hash = siphash(value + len - n, n);
+		if (!hash || hash == forms[i].hash) // if unreadable, capture fails too and reports it
+			return 1;
+	}
+	return 0;
+}
+
+enum { ABSENT, FOUND, UNREADABLE };
+
+// search_block looks in one block of a value, and in the start of the next, for
+// where a form ends.
+__attribute__((noinline)) int search_block(u64 value, u64 offset, u64 len)
+{
+	u8 b[BLOCK + WINDOW] = {};
+	u64 h = 0;
+	len -= offset;
+	if (len > BLOCK + WINDOW - 1)
+		len = BLOCK + WINDOW - 1;
+	if (bpf_probe_read_user(b, len, (void *)(value + offset)))
+		return UNREADABLE;
+	for (u32 i = 0; i < BLOCK + WINDOW - 1 && i < len; i++) {
+		h = h * multiplier + b[i];
+		if (i >= WINDOW)
+			h -= b[i - WINDOW] * leaving;
+		if (i >= WINDOW - 1 && windows[h >> 54] >> (h >> 48 & 63) & 1 && ends_form(value, offset + i + 1))
+			return FOUND;
+	}
+	return ABSENT;
+}
+
+__attribute__((noinline)) int search(u64 value, u64 len)
+{
+	for (u32 offset = 0; offset < MAX_SEARCHED && offset + WINDOW <= len; offset += BLOCK) {
+		// The block's length is worked out there, because a branch here would make
+		// the verifier follow every combination of blocks.
+		int result = search_block(value, offset, len);
+		if (result != ABSENT)
+			return result;
+	}
+	return ABSENT;
+}
+
 static __always_inline int is_method(u64 start)
 {
 	return start == NAME8(':', 'm', 'e', 't', 'h', 'o', 'd', 0);
 }
 
-// field captures one header of a request, unless its value is too short to matter.
+// field captures a header of a request if its value contains a form of the key.
+// Of the others it passes on only :authority, and that there was a :method.
 static __always_inline int field(u32 kind, u64 conn, const char *name, u64 value, u64 len)
 {
 	u64 start = *(u64 *)name;
 	int authority = start == NAME8(':', 'a', 'u', 't', 'h', 'o', 'r', 'i');
-	if (len == 0 || (len < min_value && !is_method(start) && !authority))
-		return 0;
+	if (is_method(start)) {
+		len = 0;
+	} else if (!authority) {
+		u64 searched = len > MAX_SEARCHED ? MAX_SEARCHED : len;
+		int result = search(value, searched);
+		if (result == UNREADABLE)
+			report_current(PROBLEM_READ_FAILED);
+		else if (result == ABSENT && len > MAX_SEARCHED)
+			report_current(PROBLEM_TRUNCATED);
+		if (result != FOUND)
+			return 0;
+	}
 	if (len > SMALL)
 		return capture(kind, conn, value, len, name);
 	struct small_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
@@ -445,7 +565,6 @@ int go_write_field(struct regs *ctx)
 	return field(KIND_FIELD, encoder, name, value, len);
 }
 
-// Not static, so that the verifier checks it once and not for every header.
 __attribute__((noinline)) int nghttp2_header(u64 session, u64 from)
 {
 	struct nghttp2_nv nv;

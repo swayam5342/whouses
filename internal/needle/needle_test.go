@@ -191,3 +191,15 @@ func TestMatchAfterIgnoresMatchesThatEndedEarlier(t *testing.T) {
 		t.Errorf("tail of %d bytes can't hold the start of a %d byte key", raw.TailLen(), n)
 	}
 }
+
+func TestFormsListsWhatMatches(t *testing.T) {
+	s := mustNew(t, "a key/with escapes", Any)
+	if len(s.Forms()) != 5 { // raw, URL and three of base64; JSON is the same as raw
+		t.Errorf("%d forms", len(s.Forms()))
+	}
+	for _, f := range s.Forms() {
+		if len(f) < MinLen {
+			t.Errorf("a form of %d bytes; the kernel needs %d", len(f), MinLen)
+		}
+	}
+}

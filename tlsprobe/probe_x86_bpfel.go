@@ -13,6 +13,13 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type probeForm struct {
+	_    structs.HostLayout
+	Hash uint64
+	Len  uint32
+	Pad  uint32
+}
+
 type probeLastWrite struct {
 	_      structs.HostLayout
 	Sp     uint64
@@ -68,8 +75,13 @@ const (
 	probeProgSslWriteEx     = "ssl_write_ex"
 	probeProgUdp4Send       = "udp4_send"
 	probeProgUdp6Send       = "udp6_send"
-	probeVarMinValue        = "min_value"
+	probeVarFormCount       = "form_count"
+	probeVarForms           = "forms"
+	probeVarLeaving         = "leaving"
+	probeVarMultiplier      = "multiplier"
 	probeVarPidnsInum       = "pidns_inum"
+	probeVarSipKey          = "sip_key"
+	probeVarWindows         = "windows"
 )
 
 // loadProbe returns the embedded CollectionSpec for probe.
@@ -145,8 +157,13 @@ type probeMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type probeVariableSpecs struct {
-	MinValue  *ebpf.VariableSpec `ebpf:"min_value"`
-	PidnsInum *ebpf.VariableSpec `ebpf:"pidns_inum"`
+	FormCount  *ebpf.VariableSpec `ebpf:"form_count"`
+	Forms      *ebpf.VariableSpec `ebpf:"forms"`
+	Leaving    *ebpf.VariableSpec `ebpf:"leaving"`
+	Multiplier *ebpf.VariableSpec `ebpf:"multiplier"`
+	PidnsInum  *ebpf.VariableSpec `ebpf:"pidns_inum"`
+	SipKey     *ebpf.VariableSpec `ebpf:"sip_key"`
+	Windows    *ebpf.VariableSpec `ebpf:"windows"`
 }
 
 // probeObjects contains all objects after they have been loaded into the kernel.
@@ -192,8 +209,13 @@ func (m *probeMaps) Close() error {
 //
 // It can be passed to loadProbeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type probeVariables struct {
-	MinValue  *ebpf.Variable `ebpf:"min_value"`
-	PidnsInum *ebpf.Variable `ebpf:"pidns_inum"`
+	FormCount  *ebpf.Variable `ebpf:"form_count"`
+	Forms      *ebpf.Variable `ebpf:"forms"`
+	Leaving    *ebpf.Variable `ebpf:"leaving"`
+	Multiplier *ebpf.Variable `ebpf:"multiplier"`
+	PidnsInum  *ebpf.Variable `ebpf:"pidns_inum"`
+	SipKey     *ebpf.Variable `ebpf:"sip_key"`
+	Windows    *ebpf.Variable `ebpf:"windows"`
 }
 
 // probePrograms contains all programs after they have been loaded into the kernel.

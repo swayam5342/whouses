@@ -107,6 +107,16 @@ func New(key []byte, kind Kind) (*Set, error) {
 // Match reports whether any form of the key is in b.
 func (s *Set) Match(b []byte) bool { return s.Index(b) >= 0 }
 
+// Forms returns the key and its encodings, without the edge characters of base64.
+// They are the Set's own memory, so Wipe clears them.
+func (s *Set) Forms() [][]byte {
+	var out [][]byte
+	for _, f := range s.forms {
+		out = append(out, f.text)
+	}
+	return out
+}
+
 // Index returns where the earliest match in b starts, or -1.
 func (s *Set) Index(b []byte) int {
 	first := -1
