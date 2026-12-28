@@ -74,7 +74,7 @@ Processes are grouped by container, then systemd unit, then program path and use
 | **Docker** | Only to rebuild the BPF code or run the live tests. |
 
 > [!NOTE]
-> The live tests have run on Linux 6.6 on amd64. The arm64 build and older kernels have not been tested yet.
+> The live tests run on amd64 and arm64. Kernels before 6.6, which need another way to attach the probes, have not been tested yet.
 
 <br>
 
