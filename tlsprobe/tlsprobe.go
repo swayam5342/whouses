@@ -161,7 +161,7 @@ func prepare(h Handler, values [][]byte, multi bool) (*Probe, error) {
 		return nil, err
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
-		return nil, fmt.Errorf("raise the locked memory limit: %w", err)
+		return nil, fmt.Errorf("prepare to load BPF programs (this needs root): %w", err)
 	}
 	p := &Probe{
 		multi: multi, handler: h, failed: make(chan error, 1), quit: make(chan struct{}),
