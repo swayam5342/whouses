@@ -131,6 +131,37 @@ func (f form) index(b []byte) int {
 	}
 }
 
+// MatchAfter reports whether a match in b ends after b[:n]. A caller that puts
+// the tail of an earlier write in front of a new one uses it to count each match once.
+func (s *Set) MatchAfter(b []byte, n int) bool {
+	for _, f := range s.forms {
+		from := max(0, n-f.span()+1)
+		for i := f.index(b[from:]); i >= 0; i = f.index(b[from:]) {
+			end := from + i + len(f.text)
+			if f.after.mask != 0 {
+				end++
+			}
+			if end > n {
+				return true
+			}
+			from += i + 1
+		}
+	}
+	return false
+}
+
+// TailLen is how much of a write to keep so that a match split across it and the next is found.
+func (s *Set) TailLen() int {
+	longest := 0
+	for _, f := range s.forms {
+		longest = max(longest, f.span())
+	}
+	return longest - 1
+}
+
+// span is the form's length with both edge characters.
+func (f form) span() int { return len(f.text) + 2 }
+
 // Wipe overwrites the key. Best effort: the runtime may have left copies.
 func (s *Set) Wipe() {
 	for _, f := range s.forms {

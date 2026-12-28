@@ -25,18 +25,23 @@ import (
 const asCLI = "WHOUSES_TEST_AS_CLI"
 
 var (
+	testMu sync.Mutex
+	keys   []string     // every key made during the suite
+	output bytes.Buffer // everything the CLI printed during the suite
+
 	key       = newKey()
 	stateRoot string
-
-	outputMu sync.Mutex
-	output   bytes.Buffer // everything the CLI printed during the suite
 )
 
 // The punctuation makes the URL and JSON forms differ from the raw key.
 func newKey() string {
 	b := make([]byte, 16)
 	rand.Read(b)
-	return "whouses_test_" + hex.EncodeToString(b) + `/"+`
+	k := "whouses_test_" + hex.EncodeToString(b) + `/"+`
+	testMu.Lock()
+	defer testMu.Unlock()
+	keys = append(keys, k)
+	return k
 }
 
 func TestMain(m *testing.M) {
@@ -60,7 +65,7 @@ func TestMain(m *testing.M) {
 
 // encodings is written with the standard library on purpose, so a mistake in
 // internal/needle can't hide a leak.
-func encodings() map[string]string {
+func encodings(key string) map[string]string {
 	j, _ := json.Marshal(key)
 	forms := map[string]string{"raw": key, "random part": key[13:45], "url": url.QueryEscape(key), "json": string(j[1 : len(j)-1])}
 	for n := range 3 {
@@ -71,9 +76,13 @@ func encodings() map[string]string {
 }
 
 func findLeak(b []byte) string {
-	for name, form := range encodings() {
-		if bytes.Contains(b, []byte(form)) {
-			return name
+	testMu.Lock()
+	defer testMu.Unlock()
+	for _, k := range keys {
+		for name, form := range encodings(k) {
+			if bytes.Contains(b, []byte(form)) {
+				return name
+			}
 		}
 	}
 	return ""
@@ -99,14 +108,26 @@ func leakCheck() error {
 	})
 }
 
-type run struct {
+type result struct {
 	code           int
 	stdout, stderr string
 }
 
-func cli(t *testing.T, stdin string, attr *syscall.SysProcAttr, args ...string) run {
+func cli(t *testing.T, stdin string, attr *syscall.SysProcAttr, args ...string) result {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], args...)
+	binary := os.Args[0]
+	if attr != nil {
+		// go test keeps the binary in a directory that other users can't enter.
+		b, err := os.ReadFile(binary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary = filepath.Join(stateRoot, t.Name()+".bin")
+		if err := os.WriteFile(binary, b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command(binary, args...)
 	cmd.Env = []string{asCLI + "=1"}
 	cmd.Stdin = strings.NewReader(stdin)
 	cmd.SysProcAttr = attr
@@ -115,16 +136,21 @@ func cli(t *testing.T, stdin string, attr *syscall.SysProcAttr, args ...string) 
 	if err := cmd.Run(); cmd.ProcessState == nil {
 		t.Fatal(err)
 	}
-	outputMu.Lock()
-	output.Write(stdout.Bytes())
-	output.Write(stderr.Bytes())
-	outputMu.Unlock()
-	return run{cmd.ProcessState.ExitCode(), stdout.String(), stderr.String()}
+	record(stdout.Bytes(), stderr.Bytes())
+	return result{cmd.ProcessState.ExitCode(), stdout.String(), stderr.String()}
+}
+
+func record(printed ...[]byte) {
+	testMu.Lock()
+	defer testMu.Unlock()
+	for _, b := range printed {
+		output.Write(b)
+	}
 }
 
 func state(t *testing.T) string { return filepath.Join(stateRoot, t.Name()) }
 
-func runScan(t *testing.T, stdin string, args ...string) run {
+func runScan(t *testing.T, stdin string, args ...string) result {
 	t.Helper()
 	return cli(t, stdin, nil, append([]string{"scan", "--key-stdin", "--state-dir", state(t)}, args...)...)
 }
@@ -144,7 +170,7 @@ func hold(t *testing.T, env string, args ...string) int {
 	return cmd.Process.Pid
 }
 
-func want(t *testing.T, r run, code int, parts ...string) {
+func want(t *testing.T, r result, code int, parts ...string) {
 	t.Helper()
 	if r.code != code {
 		t.Errorf("exit %d, want %d", r.code, code)
@@ -270,7 +296,7 @@ func TestStateIsPrivateAndFingerprintStable(t *testing.T) {
 
 func TestBadInputNeverEchoesTheKey(t *testing.T) {
 	short := "tooshort"
-	for name, r := range map[string]run{
+	for name, r := range map[string]result{
 		"short key":        runScan(t, short),
 		"key as argument":  runScan(t, key, key),
 		"key as command":   cli(t, "", nil, key),
@@ -336,7 +362,7 @@ func TestCoreDumpsAreOffBeforeTheKeyIsRead(t *testing.T) {
 
 // A leak check that can't fail proves nothing.
 func TestLeakCheckDetectsEveryForm(t *testing.T) {
-	for name, form := range encodings() {
+	for name, form := range encodings(key) {
 		if findLeak([]byte("x"+form+"x")) == "" {
 			t.Errorf("%s form not detected", name)
 		}

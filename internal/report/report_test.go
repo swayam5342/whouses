@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/swayam5342/whouses/internal/needle"
 	"github.com/swayam5342/whouses/internal/procscan"
+	"github.com/swayam5342/whouses/internal/watch"
 	"github.com/swayam5342/whouses/procinfo"
 )
 
@@ -73,5 +75,32 @@ func TestTextNeutralisesControlCharacters(t *testing.T) {
 	}}, nil, needle.Any)
 	if out := text(t, r); strings.Contains(out, "\x1b") || strings.Contains(out, "\nVerdict: NO USE") {
 		t.Errorf("control characters reached the output: %q", out)
+	}
+}
+
+func TestWatchReport(t *testing.T) {
+	at := time.Now()
+	r := FromScan(procscan.Result{Holders: []procscan.Holder{{Process: proc(3, "unit", "b.service"), Where: []string{"environ:K"}}}}, nil, needle.Any)
+	r.Time = at
+	r.AddWatch(7*24*time.Hour+time.Minute, []watch.Sender{
+		{Process: proc(1, "unit", "a.service"), Count: 1900, First: at.Add(-time.Hour), Last: at.Add(-2 * time.Minute), Destinations: map[string]uint64{"api.stripe.com": 1900}},
+		{Process: proc(2, "unit", "a.service"), Count: 4, First: at.Add(-2 * time.Hour), Last: at.Add(-time.Hour), Destinations: map[string]uint64{"api.stripe.com": 3, "": 1}},
+	}, []string{"lost-writes"})
+	if r.Verdict != NotSafe || r.ExitCode() != 10 {
+		t.Errorf("%s, exit %d; want %s, exit 10", r.Verdict, r.ExitCode(), NotSafe)
+	}
+	out := text(t, r)
+	for _, want := range []string{"watched 7d 0h", "SENDING", "pid 1 (+1 more)", "api.stripe.com, unknown", "last 2m ago", "x1904", "HOLDING", "GAP", "1 workload is sending this key"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("text lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestQuietWatchIsInconclusive(t *testing.T) {
+	r := FromScan(procscan.Result{}, nil, needle.Any)
+	r.AddWatch(time.Second/2, nil, nil)
+	if r.Verdict != Inconclusive || !strings.Contains(text(t, r), "watched 0s") || !strings.Contains(text(t, r), "not measured yet") {
+		t.Errorf("a quiet watch must stay inconclusive until coverage is measured:\n%s", text(t, r))
 	}
 }

@@ -1,15 +1,19 @@
 //go:build linux
 
-// Command whouses reports which processes on this host still hold a known key.
+// Command whouses reports which processes on this host still hold or send a known key.
 package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,6 +22,8 @@ import (
 	"github.com/swayam5342/whouses/internal/needle"
 	"github.com/swayam5342/whouses/internal/procscan"
 	"github.com/swayam5342/whouses/internal/report"
+	"github.com/swayam5342/whouses/internal/watch"
+	"github.com/swayam5342/whouses/tlsprobe"
 )
 
 const (
@@ -25,12 +31,15 @@ const (
 	maxFile = 64 << 20
 )
 
-const usage = `whouses scan --key-stdin [--kind bearer|basic|aws|signing] [--label NAME]
-             [--files PATH]... [--state-dir DIR] [--json]
+const usage = `whouses scan  --key-stdin [options]
+whouses check --key-stdin --watch 7d [options]
 
-Lists the processes on this host that hold a key you already have. Run it as
-root in the host PID namespace. Without --key-stdin it prompts for the key.
+scan lists the processes on this host that hold a key you already have. check
+first watches what programs send through OpenSSL, then scans. Ctrl-C ends the
+watch early and still prints the report. Run both as root in the host PID
+namespace. Without --key-stdin they prompt for the key.
 
+  --watch TIME     how long to watch, such as 90m, 12h or 7d (check only)
   --key-stdin      read the key from standard input
   --kind KIND      what the key is; an aws key is two lines: key ID, then secret
   --label NAME     a name for the key, to compare reports between hosts
@@ -40,7 +49,7 @@ root in the host PID namespace. Without --key-stdin it prompts for the key.
 
 There is no --key flag, because other users can see command-line arguments.
 
-Exit codes: 11 STILL HELD, 12 INCONCLUSIVE, 1 the tool failed.
+Exit codes: 10 NOT SAFE TO REVOKE, 11 STILL HELD, 12 INCONCLUSIVE, 1 the tool failed.
 
 Limits:
   - It sees the environment at exec time, not later changes. A program can also
@@ -48,7 +57,13 @@ Limits:
   - It misses keys loaded from a file or a vault. --files searches a file, but
     finding a key there does not show that a process loaded it.
   - Child processes inherit variables they may never use.
-  - It does not watch traffic, so it can never show that a key is unused.
+  - scan does not watch traffic, so it can never show that a key is unused.
+  - check sees only HTTP/1.1 over OpenSSL. It misses HTTP/2, other TLS libraries,
+    Go programs, unencrypted traffic, and OpenSSL built into a program without symbols.
+  - check can miss a key sent in the first moments of a program whose copy of
+    OpenSSL no earlier program has used.
+  - The xN count is write attempts. A program that retries a write counts again.
+  - The host a key was sent to is what the client claimed.
 `
 
 func main() {
@@ -62,11 +77,11 @@ func main() {
 		return
 	}
 	// Arguments are never echoed below: one of them may be a mistyped key.
-	if len(args) == 0 || args[0] != "scan" {
-		fmt.Fprintln(os.Stderr, "whouses: the only command so far is scan; see whouses --help")
+	if len(args) == 0 || args[0] != "scan" && args[0] != "check" {
+		fmt.Fprintln(os.Stderr, "whouses: the commands so far are scan and check; see whouses --help")
 		os.Exit(1)
 	}
-	os.Exit(scan(args[1:]))
+	os.Exit(run(args[0], args[1:]))
 }
 
 // harden keeps the key out of core dumps and away from debuggers run by the same user.
@@ -80,34 +95,59 @@ func harden() error {
 	return nil
 }
 
-func scan(args []string) int {
-	var files []string
-	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+type options struct {
+	kind     needle.Kind
+	label    string
+	stateDir string
+	files    []string
+	json     bool
+	watch    time.Duration // 0 for a scan
+}
+
+func run(command string, args []string) int {
+	var opt options
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // the package's own errors quote arguments
 	keyStdin := fs.Bool("key-stdin", false, "")
 	kind := fs.String("kind", "", "")
-	label := fs.String("label", "", "")
-	stateDir := fs.String("state-dir", "/var/lib/whouses", "")
-	asJSON := fs.Bool("json", false, "")
+	fs.StringVar(&opt.label, "label", "", "")
+	fs.StringVar(&opt.stateDir, "state-dir", "/var/lib/whouses", "")
+	fs.BoolVar(&opt.json, "json", false, "")
 	fs.Func("files", "", func(path string) error {
-		files = append(files, path)
+		opt.files = append(opt.files, path)
 		return nil
 	})
+	var watchFor string
+	if command == "check" {
+		fs.StringVar(&watchFor, "watch", "", "")
+	}
 	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Print(usage)
 		return 0
 	} else if err != nil || fs.NArg() > 0 {
-		fmt.Fprintln(os.Stderr, "whouses: unknown flag or extra argument; see whouses scan --help")
+		fmt.Fprintln(os.Stderr, "whouses: unknown flag or extra argument; see whouses --help")
 		return 1
 	}
+	opt.kind = needle.Kind(*kind)
+	if command == "check" {
+		if opt.kind == needle.Signing {
+			fmt.Fprintln(os.Stderr, "whouses: a signing key is never sent, so watching can't find it; use scan")
+			return 1
+		}
+		var err error
+		if opt.watch, err = parseWatch(watchFor); err != nil {
+			fmt.Fprintln(os.Stderr, "whouses:", err)
+			return 1
+		}
+	}
 
-	key, err := readKey(*keyStdin, needle.Kind(*kind))
+	key, err := readKey(*keyStdin, opt.kind)
 	defer func() { clear(key) }()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "whouses: read key:", err)
 		return 1
 	}
-	set, err := needle.New(key, needle.Kind(*kind))
+	set, err := needle.New(key, opt.kind)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "whouses:", err)
 		return 1
@@ -115,7 +155,7 @@ func scan(args []string) int {
 	defer set.Wipe()
 
 	var out bytes.Buffer
-	code, err := buildReport(&out, set, needle.Kind(*kind), *label, *stateDir, files, *asJSON)
+	code, err := buildReport(&out, set, opt)
 	// Paths, unit names and labels come from outside and could contain the key.
 	if err != nil {
 		msg := err.Error()
@@ -136,8 +176,8 @@ func scan(args []string) int {
 	return code
 }
 
-func buildReport(w io.Writer, set *needle.Set, kind needle.Kind, label, stateDir string, files []string, asJSON bool) (int, error) {
-	fingerprint, err := set.Fingerprint(stateDir)
+func buildReport(w io.Writer, set *needle.Set, opt options) (int, error) {
+	fingerprint, err := set.Fingerprint(opt.stateDir)
 	if err != nil {
 		return 0, err
 	}
@@ -145,7 +185,14 @@ func buildReport(w io.Writer, set *needle.Set, kind needle.Kind, label, stateDir
 	if err != nil {
 		return 0, err
 	}
-	found, err := searchFiles(files, set)
+	var sent observation
+	if opt.watch > 0 {
+		if sent, err = observe(set, opt.watch); err != nil {
+			return 0, err
+		}
+	}
+	// The scan comes last, so that it shows who holds the key now and not who did days ago.
+	found, err := searchFiles(opt.files, set)
 	if err != nil {
 		return 0, err
 	}
@@ -153,12 +200,72 @@ func buildReport(w io.Writer, set *needle.Set, kind needle.Kind, label, stateDir
 	if err != nil {
 		return 0, err
 	}
-	r := report.FromScan(result, found, kind)
-	r.Host, r.Time, r.Fingerprint, r.Label = host, time.Now().UTC().Truncate(time.Second), fingerprint, label
-	if asJSON {
+	r := report.FromScan(result, found, opt.kind)
+	r.Host, r.Time, r.Fingerprint, r.Label = host, time.Now().UTC().Truncate(time.Second), fingerprint, opt.label
+	if opt.watch > 0 {
+		r.AddWatch(sent.watched, sent.senders, sent.gaps)
+	}
+	if opt.json {
 		return r.ExitCode(), r.JSON(w)
 	}
 	return r.ExitCode(), r.Text(w)
+}
+
+type observation struct {
+	watched time.Duration
+	senders []watch.Sender
+	gaps    []string
+}
+
+// observe watches until the time is up or a signal arrives.
+// shortcut: results are only in memory, so a crash or reboot loses the watch;
+// milestone 3 saves them and records the time away as a gap.
+func observe(set *needle.Set, length time.Duration) (observation, error) {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	watcher := watch.New("/proc", set)
+	defer watcher.Wipe()
+	probe, err := tlsprobe.Start(watcher)
+	if err != nil {
+		return observation{}, err
+	}
+	begin := time.Now()
+	fmt.Fprintf(os.Stderr, "whouses: watching for %s, %d OpenSSL files hooked; Ctrl-C stops early and prints the report\n", length, probe.Hooked())
+
+	early := false
+	select {
+	case <-time.After(length):
+	case <-ctx.Done():
+		early = true
+	case err = <-probe.Failed():
+	}
+	watched := time.Since(begin)
+	probe.Stop()
+	if err != nil {
+		return observation{}, err
+	}
+	o := observation{watched, watcher.Senders(), watcher.Gaps()}
+	if early {
+		o.gaps = append(o.gaps, "ended-early")
+	}
+	if probe.Missed() > 0 {
+		o.gaps = append(o.gaps, "attach-failed")
+	}
+	return o, nil
+}
+
+// parseWatch accepts whole days as well as Go durations.
+func parseWatch(s string) (time.Duration, error) {
+	d, err := time.ParseDuration(s)
+	if days, ok := strings.CutSuffix(s, "d"); ok {
+		var n uint64
+		n, err = strconv.ParseUint(days, 10, 16)
+		d = time.Duration(n) * 24 * time.Hour
+	}
+	if err != nil || d < time.Second {
+		return 0, errors.New("check needs --watch with a time of at least 1s, such as 90m, 12h or 7d")
+	}
+	return d, nil
 }
 
 func readKey(fromStdin bool, kind needle.Kind) ([]byte, error) {

@@ -175,3 +175,19 @@ func TestReadAllReusesBufferAndEnforcesLimit(t *testing.T) {
 		t.Errorf("err = %v, want ErrTooLarge", err)
 	}
 }
+
+func TestMatchAfterIgnoresMatchesThatEndedEarlier(t *testing.T) {
+	const k = "whouses_test_0123"
+	raw := mustNew(t, k, Bearer)
+	b := []byte("..." + k + "...")
+	end := 3 + len(k)
+	if !raw.MatchAfter(b, end-1) || raw.MatchAfter(b, end) {
+		t.Error("a raw match must count only if it ends after the given offset")
+	}
+	if !raw.MatchAfter([]byte(k+k), len(k)) {
+		t.Error("a second match after an earlier one was missed")
+	}
+	if n := len(k); raw.TailLen() < n-1 {
+		t.Errorf("tail of %d bytes can't hold the start of a %d byte key", raw.TailLen(), n)
+	}
+}
